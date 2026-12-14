@@ -54,6 +54,12 @@ const TASK_ID_DESCRIPTION =
 
 const DEFAULT_MAX_DOWNLOAD_MB = 200;
 
+/**
+ * How long a create request keeps retrying 409 (the same Idempotency-Key is
+ * still being processed upstream) before giving up. Exposed for tests.
+ */
+export const createTaskRetryWindow = { conflictMs: 60_000 };
+
 export class HiApi implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'HiAPI',
@@ -468,6 +474,7 @@ async function createTask(
 			headers: { 'idempotency-key': idempotencyKey },
 			timeoutMs: 60000,
 			returnFullResponse: true,
+			conflictWaitMs: createTaskRetryWindow.conflictMs,
 		});
 	} catch (error) {
 		throw describeCreateError(context, itemIndex, error, idempotencyKey);

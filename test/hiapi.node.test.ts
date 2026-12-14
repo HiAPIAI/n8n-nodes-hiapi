@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { HiApi } from '../nodes/HiApi/HiApi.node';
+import { HiApi, createTaskRetryWindow } from '../nodes/HiApi/HiApi.node';
 import { clearUploadUrlCache } from '../nodes/HiApi/generic/api';
 import { createExecuteContext, httpError } from './helpers/context';
 
@@ -8,6 +8,10 @@ const MODEL = 'flux-2-klein-4b/text-to-image';
 
 beforeEach(() => {
 	clearUploadUrlCache();
+});
+
+afterEach(() => {
+	createTaskRetryWindow.conflictMs = 60_000;
 });
 
 function createParams(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -623,8 +627,44 @@ describe('HiAPI node - errors, retries and continueOnFail', () => {
 		);
 	});
 
-	it('does not retry a 409 conflict and reports it', async () => {
+	it('retries 409 with the same key until HiAPI replays the created task', async () => {
+		let posts = 0;
 		const { context, calls } = createExecuteContext({
+			parameters: createParams({ waitForCompletion: false }),
+			http: () => {
+				posts += 1;
+				if (posts <= 2) {
+					const conflict = httpError(409, {
+						code: 409,
+						error_code: 'IDEMPOTENT_REQUEST_IN_PROGRESS',
+						message: 'the request with this Idempotency-Key is still being processed',
+					});
+					Object.assign((conflict as { response: { headers: Record<string, string> } }).response, {
+						headers: { 'retry-after': '0' },
+					});
+					throw conflict;
+				}
+				return {
+					body: { code: 200, data: { taskId: 'task_after_409' } },
+					headers: { 'Idempotent-Replay': 'true' },
+					statusCode: 200,
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const postCalls = calls.filter((call) => call.method === 'POST');
+
+		expect(result[0][0].json.taskId).toBe('task_after_409');
+		expect(result[0][0].json.replayed).toBe(true);
+		expect(postCalls).toHaveLength(3);
+		const keys = postCalls.map((call) => call.headers?.['idempotency-key']);
+		expect(new Set(keys).size).toBe(1);
+	});
+
+	it('gives up on 409 after the conflict window and keeps the key in the error', async () => {
+		createTaskRetryWindow.conflictMs = 150;
+		const { context } = createExecuteContext({
 			parameters: createParams(),
 			http: () => {
 				throw httpError(409, {
@@ -635,8 +675,33 @@ describe('HiAPI node - errors, retries and continueOnFail', () => {
 			},
 		});
 
-		await expect(new HiApi().execute.call(context)).rejects.toThrow(/still being processed/);
-		expect(calls).toHaveLength(1);
+		let caught: Error & { description?: string } = new Error('not thrown');
+		try {
+			await new HiApi().execute.call(context);
+		} catch (error) {
+			caught = error as Error & { description?: string };
+		}
+
+		expect(caught.message).toContain('still being processed');
+		expect(String(caught.description)).toMatch(/Idempotency-Key: [0-9a-f]{32}/);
+		expect(String(caught.description)).toContain('still processing');
+	});
+
+	it('keeps the Idempotency-Key in continueOnFail items when 409 never resolves', async () => {
+		createTaskRetryWindow.conflictMs = 150;
+		const { context } = createExecuteContext({
+			parameters: createParams(),
+			continueOnFail: true,
+			http: () => {
+				throw httpError(409, { message: 'still being processed' });
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const json = result[0][0].json;
+
+		expect(String(json.error)).toContain('still being processed');
+		expect(String(json.idempotencyKey)).toMatch(/^[0-9a-f]{32}$/);
 	});
 
 	it('retries transient network errors flagged with a string error code', async () => {

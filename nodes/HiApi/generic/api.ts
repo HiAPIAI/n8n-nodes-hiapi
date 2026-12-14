@@ -115,8 +115,11 @@ export function isRetryableError(error: unknown): boolean {
 function retryDelayMs(error: unknown, attempt: number): number {
 	const record = asRecord(error);
 	const response = asRecord(record?.response);
-	const retryAfter = asRecord(response?.headers)?.['retry-after'];
-	const seconds = typeof retryAfter === 'string' ? Number(retryAfter) : NaN;
+	const headers = asRecord(response?.headers);
+	const retryAfterEntry = headers
+		? Object.entries(headers).find(([name]) => name.toLowerCase() === 'retry-after')
+		: undefined;
+	const seconds = typeof retryAfterEntry?.[1] === 'string' ? Number(retryAfterEntry[1]) : NaN;
 	if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 30000);
 	return Math.min(500 * 2 ** attempt, 8000);
 }
@@ -131,7 +134,15 @@ export interface HiApiRequestOptions {
 	retries?: number;
 	/** Return `{ body, headers, statusCode }` instead of only the parsed body. */
 	returnFullResponse?: boolean;
+	/**
+	 * Total time to keep retrying a 409 (same Idempotency-Key still being
+	 * processed upstream), honouring Retry-After. 0 disables conflict retries.
+	 */
+	conflictWaitMs?: number;
 }
+
+/** Safety cap so a misbehaving Retry-After cannot spin forever. */
+const MAX_CONFLICT_ATTEMPTS = 50;
 
 /**
  * Single entry point for every HiAPI call. Network errors, 408/425/429 and 5xx
@@ -144,10 +155,14 @@ export async function hiApiRequest<T>(
 ): Promise<T> {
 	const { method, baseUrl, path, body, headers = {}, timeoutMs = 60000 } = options;
 	const retries = options.retries ?? MAX_RETRIES;
+	const conflictWaitMs = options.conflictWaitMs ?? 0;
 	const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
 	let lastError: unknown;
+	let attempt = 0;
+	let conflictAttempts = 0;
+	let conflictDeadline: number | undefined;
 
-	for (let attempt = 0; attempt <= retries; attempt++) {
+	for (;;) {
 		try {
 			return (await context.helpers.httpRequestWithAuthentication.call(
 				context,
@@ -164,8 +179,25 @@ export async function hiApiRequest<T>(
 			)) as T;
 		} catch (error) {
 			lastError = error;
-			if (attempt === retries || !isRetryableError(error)) break;
+
+			// 409 = the earlier request with this Idempotency-Key is still being
+			// processed. Keep the same key and wait for the replayed 200.
+			if (conflictWaitMs > 0 && getHttpCode(error) === 409) {
+				conflictDeadline ??= Date.now() + conflictWaitMs;
+				conflictAttempts += 1;
+				const remaining = conflictDeadline - Date.now();
+				if (conflictAttempts <= MAX_CONFLICT_ATTEMPTS && remaining > 0) {
+					const delay = Math.min(retryDelayMs(error, attempt), remaining);
+					await sleep(Math.max(delay, 0), context.getExecutionCancelSignal?.());
+					attempt += 1;
+					continue;
+				}
+				break;
+			}
+
+			if (attempt >= retries || !isRetryableError(error)) break;
 			await sleep(retryDelayMs(error, attempt), context.getExecutionCancelSignal?.());
+			attempt += 1;
 		}
 	}
 
