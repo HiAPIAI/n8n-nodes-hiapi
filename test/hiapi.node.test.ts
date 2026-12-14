@@ -65,9 +65,7 @@ describe('HiAPI node - Create Task', () => {
 			url: 'https://api.hiapi.test/v1/tasks',
 			body: { model: MODEL, input: { prompt: 'a cat astronaut' } },
 		});
-		expect(calls[0].headers?.['idempotency-key']).toMatch(
-			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-		);
+		expect(calls[0].headers?.['idempotency-key']).toMatch(/^[0-9a-f]{32}$/);
 	});
 
 	it('retries a download once the CDN edge recovers and names the file after the model', async () => {
@@ -99,6 +97,229 @@ describe('HiAPI node - Create Task', () => {
 
 		expect(downloads).toBe(2);
 		expect(binary?.fileName).toMatch(/^flux-2-klein-4b-text-to-image-\d+-0\.png$/);
+	});
+
+	it('derives a stable Idempotency-Key per execution, node, item and run', async () => {
+		const postKeyFor = async (
+			executionId: string | null,
+			runIndex = 0,
+			override?: string,
+		): Promise<string | undefined> => {
+			const { context, calls } = createExecuteContext({
+				parameters: createParams({
+					waitForCompletion: false,
+					additionalFields: { ...(override ? { idempotencyKey: override } : {}) },
+				}),
+				executionId,
+				runIndex,
+				http: () => createdTask('task_key'),
+			});
+			await new HiApi().execute.call(context);
+			return calls.find((call) => call.method === 'POST')?.headers?.['idempotency-key'];
+		};
+
+		const first = await postKeyFor('execution-a');
+		// Retry On Fail replays execute() with the same execution/run index: same key.
+		expect(await postKeyFor('execution-a')).toBe(first);
+		// A new execution (manual re-run) is a new generation: new key.
+		expect(await postKeyFor('execution-b')).not.toBe(first);
+		expect(await postKeyFor('execution-a', 1)).not.toBe(first);
+		// Manual single-step tests have no execution ID: random UUID.
+		const randomKey = await postKeyFor(null);
+		expect(randomKey).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+		);
+		expect(await postKeyFor(null)).not.toBe(randomKey);
+		// Explicit override wins.
+		expect(await postKeyFor('execution-a', 0, 'my-own-key')).toBe('my-own-key');
+	});
+
+	it('marks a replayed request when HiAPI reuses the task behind the Idempotency-Key', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({ waitForCompletion: false }),
+			http: () => ({
+				body: { code: 200, data: { taskId: 'task_replay' } },
+				headers: { 'Idempotent-Replay': 'true' },
+				statusCode: 200,
+			}),
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json.taskId).toBe('task_replay');
+		expect(result[0][0].json.replayed).toBe(true);
+	});
+
+	it('uploads binary images and fills an array image field with every file', async () => {
+		let uploads = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({
+				model: 'nano-banana-2',
+				prompt: 'turn these into a postcard',
+				waitForCompletion: false,
+				imageBinaryProperties: 'data, second',
+				additionalFields: { pollIntervalSeconds: 0.2 },
+			}),
+			items: [
+				{
+					json: {},
+					binary: {
+						data: { fileName: 'first.png', mimeType: 'image/png' },
+						second: { fileName: 'second.jpg', mimeType: 'image/jpeg' },
+					},
+				} as never,
+			],
+			http: (call) => {
+				if (call.url.endsWith('/v1/uploads')) {
+					uploads += 1;
+					return { code: 200, data: { url: `https://cdn.hiapi.test/upload-${uploads}.png` } };
+				}
+				return createdTask('task_images');
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const taskCall = calls.find((call) => call.url.endsWith('/v1/tasks'));
+
+		expect(uploads).toBe(2);
+		expect(taskCall?.credentialType).toBe('hiApiApi');
+		expect(taskCall?.body).toEqual({
+			model: 'nano-banana-2',
+			input: {
+				image_input: [
+					'https://cdn.hiapi.test/upload-1.png',
+					'https://cdn.hiapi.test/upload-2.png',
+				],
+				prompt: 'turn these into a postcard',
+			},
+		});
+		expect(result[0][0].json.uploadedImages).toHaveLength(2);
+	});
+
+	it('fills a single-image field with the first file and skips prompt for models without one', async () => {
+		let uploads = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({
+				model: '851-labs/background-remover',
+				prompt: 'this model has no prompt field',
+				waitForCompletion: false,
+				imageBinaryProperties: 'data,second',
+				additionalFields: { pollIntervalSeconds: 0.2 },
+			}),
+			items: [
+				{
+					json: {},
+					binary: {
+						data: { fileName: 'cutout.png', mimeType: 'image/png' },
+						second: { fileName: 'spare.png', mimeType: 'image/png' },
+					},
+				} as never,
+			],
+			http: (call) => {
+				if (call.url.endsWith('/v1/uploads')) {
+					uploads += 1;
+					return { data: { url: `https://cdn.hiapi.test/${uploads}.png` } };
+				}
+				return createdTask('task_single');
+			},
+		});
+
+		await new HiApi().execute.call(context);
+		const taskCall = calls.find((call) => call.url.endsWith('/v1/tasks'));
+
+		expect(taskCall?.body).toEqual({
+			model: '851-labs/background-remover',
+			input: { image_url: 'https://cdn.hiapi.test/1.png' },
+		});
+	});
+
+	it('refuses to upload images when the model has no free image field', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({
+				model: 'nano-banana-2',
+				waitForCompletion: false,
+				imageBinaryProperties: 'data',
+				additionalFields: { inputJson: '{"image_input":["https://user.example/x.png"]}' },
+			}),
+			items: [
+				{ json: {}, binary: { data: { fileName: 'a.png', mimeType: 'image/png' } } } as never,
+			],
+			http: (call) =>
+				call.url.endsWith('/v1/uploads')
+					? { data: { url: 'https://cdn.hiapi.test/up.png' } }
+					: createdTask('task_conflict'),
+		});
+
+		await expect(new HiApi().execute.call(context)).rejects.toThrow(
+			'has no free image input field',
+		);
+	});
+
+	it('tolerates a short 404 right after creating the task', async () => {
+		let polls = 0;
+		const { context } = createExecuteContext({
+			parameters: createParams({ additionalFields: { pollIntervalSeconds: 0.2 } }),
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_lag');
+				polls += 1;
+				if (polls === 1) throw httpError(404, { message: 'task not found yet' });
+				return { data: { taskId: 'task_lag', status: 'success', output: [] } };
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json.status).toBe('success');
+		expect(polls).toBe(2);
+	});
+
+	it('returns a timeout instead of failing when polling errors run past the deadline', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({
+				additionalFields: { pollIntervalSeconds: 0.2, timeoutMinutes: 0.002 },
+			}),
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_late');
+				throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const json = result[0][0].json;
+
+		expect(json.timedOut).toBe(true);
+		expect(json.taskId).toBe('task_late');
+		expect(String(json.hint)).toContain('Get Task');
+	});
+
+	it('skips result downloads above the size limit but keeps the URL', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({ downloadBinary: true, maxDownloadSizeMb: 0.001 }),
+			http: (call) => {
+				if (call.method === 'HEAD') {
+					return { statusCode: 200, headers: { 'content-length': '10485760' } };
+				}
+				if (call.method === 'POST') return createdTask('task_big');
+				return {
+					data: {
+						taskId: 'task_big',
+						status: 'success',
+						output: [{ url: 'https://cdn.hiapi.test/big.mp4', type: 'video' }],
+					},
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const json = result[0][0].json;
+
+		expect(result[0][0].binary).toBeUndefined();
+		expect(json.output).toEqual([
+			expect.objectContaining({ url: 'https://cdn.hiapi.test/big.mp4' }),
+		]);
+		expect(json.skippedDownloads).toEqual([
+			expect.objectContaining({ url: 'https://cdn.hiapi.test/big.mp4', sizeBytes: 10485760 }),
+		]);
 	});
 
 	it('merges Input Parameters JSON and the callback URL into the task body', async () => {
@@ -396,6 +617,51 @@ describe('HiAPI node - errors, retries and continueOnFail', () => {
 		expect(postCalls).toHaveLength(3);
 		const keys = postCalls.map((call) => call.headers?.['idempotency-key']);
 		expect(new Set(keys).size).toBe(1);
+	});
+
+	it('keeps the task ID in continueOnFail items when polling fails after creation', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({ additionalFields: { pollIntervalSeconds: 0.2 } }),
+			continueOnFail: true,
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_keep');
+				return {
+					data: {
+						taskId: 'task_keep',
+						status: 'fail',
+						error: { code: 'GENERATION_FAILED', message: 'upstream exploded' },
+					},
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const json = result[0][0].json;
+
+		expect(json.error).toBe('upstream exploded');
+		expect(json.taskId).toBe('task_keep');
+	});
+
+	it('retries 5xx errors even when the status arrives as a numeric string', async () => {
+		let posts = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({ waitForCompletion: false }),
+			http: () => {
+				posts += 1;
+				if (posts === 1) {
+					throw Object.assign(new Error('server error'), {
+						httpCode: '500',
+						response: { status: 500, body: { message: 'internal error' } },
+					});
+				}
+				return createdTask('task_5xx');
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json.taskId).toBe('task_5xx');
+		expect(calls.filter((call) => call.method === 'POST')).toHaveLength(2);
 	});
 
 	it('returns an error item instead of failing when continueOnFail is on', async () => {

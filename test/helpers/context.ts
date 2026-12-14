@@ -5,6 +5,8 @@ import type {
 	INode,
 } from 'n8n-workflow';
 
+import { MODELS_URL } from '../../nodes/HiApi/generic/catalog';
+
 export interface RecordedCall {
 	credentialType?: string;
 	method: string;
@@ -44,13 +46,23 @@ const EXTENSIONS: Record<string, string> = {
 	'audio/mpeg': 'mp3',
 };
 
-export function createExecuteContext(options: {
+export interface ExecuteContextOptions {
 	parameters: Record<string, unknown>;
 	http: HttpHandler;
 	items?: IDataObject[];
 	continueOnFail?: boolean;
 	credentials?: { apiKey: string; baseUrl?: string };
-}): { context: IExecuteFunctions; calls: RecordedCall[] } {
+	/** `null` simulates a context without an execution ID (single-step manual test). */
+	executionId?: string | null;
+	runIndex?: number;
+	/** Bytes returned by helpers.getBinaryDataBuffer. */
+	binaryBuffer?: Buffer;
+}
+
+export function createExecuteContext(options: ExecuteContextOptions): {
+	context: IExecuteFunctions;
+	calls: RecordedCall[];
+} {
 	const calls: RecordedCall[] = [];
 	const items = (options.items ?? [{}]) as never[];
 
@@ -69,6 +81,11 @@ export function createExecuteContext(options: {
 			baseUrl: 'https://api.hiapi.test',
 			...options.credentials,
 		}),
+		getExecutionId: () => {
+			if (options.executionId === null) throw new Error('No execution ID in single step mode');
+			return options.executionId ?? 'execution-test-1';
+		},
+		runIndex: options.runIndex ?? 0,
 		continueOnFail: () => options.continueOnFail === true,
 		getExecutionCancelSignal: () => undefined,
 		helpers: {
@@ -80,13 +97,25 @@ export function createExecuteContext(options: {
 					headers: request.headers as Record<string, string>,
 					body: request.body,
 				}),
-			httpRequest: async (request: IDataObject) =>
-				run({
+			httpRequest: async (request: IDataObject) => {
+				// The model catalog is fetched at execution time too; keep it out of
+				// the recorded calls and answer with an empty payload so tests fall
+				// back to the bundled snapshot.
+				if (String(request.url) === MODELS_URL) {
+					return { schemaVersion: 2, models: [] };
+				}
+				return run({
 					method: String(request.method),
 					url: String(request.url),
 					encoding: request.encoding as string | undefined,
 					headers: request.headers as Record<string, string>,
-				}),
+				});
+			},
+			getBinaryDataBuffer: async (itemIndex: number, propertyName: string) => {
+				void itemIndex;
+				void propertyName;
+				return options.binaryBuffer ?? Buffer.from('fake-binary');
+			},
 			prepareBinaryData: async (buffer: Buffer, fileName: string, mimeType: string) => ({
 				data: buffer.toString('base64'),
 				mimeType,

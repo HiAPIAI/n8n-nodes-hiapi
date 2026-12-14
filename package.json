@@ -1,7 +1,7 @@
 {
 	"name": "n8n-nodes-hiapi",
 	"version": "0.1.0",
-	"description": "n8n community node for HiAPI — run async image, video, audio and 3D generation tasks on one unified API",
+	"description": "n8n community node for HiAPI \u2014 run async image, video, audio and 3D generation tasks on one unified API",
 	"license": "MIT",
 	"homepage": "https://hiapi.ai",
 	"keywords": [
@@ -36,7 +36,8 @@
 		"prepublishOnly": "n8n-node prerelease"
 	},
 	"files": [
-		"dist"
+		"dist",
+		"!dist/docs"
 	],
 	"n8n": {
 		"n8nNodesApiVersion": 1,
@@ -49,9 +50,9 @@
 		]
 	},
 	"devDependencies": {
-		"@n8n/node-cli": "*",
+		"@n8n/node-cli": "^1.5.5",
 		"eslint": "9.32.0",
-		"n8n-workflow": "*",
+		"n8n-workflow": "^3.5.3",
 		"prettier": "3.6.2",
 		"release-it": "^21.1.0",
 		"typescript": "5.9.2",

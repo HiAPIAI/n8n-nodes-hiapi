@@ -42,11 +42,14 @@ Submits `POST /v1/tasks` and returns the task.
 | Parameter | Meaning |
 | --- | --- |
 | Model | Dropdown loaded live from the public HiAPI catalog (`models.json`). Only online models that use the asynchronous task API are listed; every entry shows its category and starting price, e.g. `[IMAGE] Nano Banana 2 — from $0.018 per image`. A bundled snapshot keeps the list available offline. |
-| Prompt | Main instruction. Sent as `input.prompt`, or `input.text` for speech models like Qwen TTS. |
+| Prompt | Main instruction. Sent as `input.prompt`, or `input.text` for speech models like Qwen TTS. Models without a prompt/text input (background removal, try-on, upscale, …) ignore it. |
+| Input Image Binary Property | Comma separated binary properties of the input item (e.g. `data` or `image1,image2`). Files are uploaded to HiAPI (free) and filled into the model's image fields — see [Images from binary data](#images-from-binary-data). |
 | Wait for Completion | On (default): polls every 5 seconds and returns the output list. Off: returns the task ID right away. |
 | Download Result Files | Also downloads generated files into n8n binary data (`data`, `data2`, …). HiAPI result URLs expire, so enable this when you need the file later. |
+| Max Download Size (MB) | Files above this size are not downloaded; the output keeps their URL in `skippedDownloads` (default 200, 0 = no limit). |
 | Additional Fields → Input Parameters (JSON) | All remaining model inputs as JSON, e.g. `{"resolution": "1K", "aspect_ratio": "16:9"}`. See each model's documentation on hiapi.ai for the supported fields. |
 | Additional Fields → Callback URL | Optional webhook URL that HiAPI calls when the task finishes. |
+| Additional Fields → Idempotency Key | Optional override for the generated key (see [Reliability details](#reliability-details)). |
 | Additional Fields → Poll Interval / Timeout | Poll interval (default 5 s) and wait budget (0 = auto: 10 min for image/audio, 30 min for video/3D). |
 
 When the task fails, the node surfaces HiAPI's own `error.message`. When the wait budget runs out the task is **not** marked as failed: you get the current status, the task ID and a `hint`, and you can fetch the result later with **Get Task**.
@@ -78,6 +81,20 @@ When the task fails, the node surfaces HiAPI's own `error.message`. When the wai
 
 For long-running videos, turn **Wait for Completion** off, then poll with a Wait node and **Get Task** (`taskId` from the previous node). See `examples/02-video-nowait-get-task.json`.
 
+### Images from binary data
+
+n8n usually hands images around as binary data. Put the binary property names into **Input Image Binary Property** and the node does the rest:
+
+1. each file is uploaded with `POST /v1/uploads` (authenticated, free, no credits),
+2. the returned URLs are written into the image fields the selected model declares in the HiAPI catalog,
+3. values you already set in `Input Parameters (JSON)` are never overwritten.
+
+Mapping rules (same as the HiAPI ComfyUI plugin): array fields such as `image_urls`, `image_input` or `input_urls` receive every uploaded file; single-image fields such as `image_url` or `first_frame_url` take one file each in catalog order; `video_url`, `audio_url` and other media fields are never filled with images. Models without an image field reject the upload instead of silently ignoring it.
+
+Typical image-to-image flow: **Create Task** (flux text-to-image, Download Result Files on) → **HiAPI** (Same model family image-to-image, Input Image Binary Property `data`). Or upload the result of any other node, e.g. Google Drive / S3 / HTTP Request.
+
+### Reliability details
+
 ![HiAPI node configuration panel](https://raw.githubusercontent.com/HiAPIAI/n8n-nodes-hiapi/main/docs/node-panel.png)
 
 The model dropdown is generated from the live catalog and shows the category and the starting price of every model:
@@ -96,16 +113,18 @@ Import them with **Workflow menu → Import from File**, then select your HiAPI 
 
 ### Reliability details
 
-- Every generated task gets its own `Idempotency-Key`. Network retries reuse that key, so a flaky connection can never create (or charge) the same task twice.
-- 408/425/429/5xx and network errors are retried up to four times with backoff; 4xx errors are not retried. Status polling survives a few short network drops instead of failing the whole node.
-- `continueOnFail` is supported: failing items return `{ "error": "<HiAPI message>" }` and the workflow keeps running.
+- **Idempotency:** one generation gets one `Idempotency-Key`, derived from the execution ID, node name, item index and run index (SHA-256 prefix). n8n's **Retry On Fail**, item retries inside the same execution, and the node's own HTTP retries all reuse the key, so HiAPI replays the original task instead of charging twice. A new execution — manual re-run, "Retry execution", or a different item/run — produces a new key, because that is a new (paid) generation. When n8n exposes no execution ID (single-step manual tests) the node falls back to a random UUID. The key used is returned as `idempotencyKey` and can be overridden with **Additional Fields → Idempotency Key**.
+- 408/425/429/5xx and network errors are retried up to four times with backoff; 4xx errors are not retried. Status polling survives a few short network drops and a brief 404 right after creation (30 s grace).
+- On timeout the task is not a failure: the item carries `taskId`, `status` and a `hint`, so **Get Task** can fetch the result later.
+- Result downloads retry transient CDN errors and are size-checked (HEAD) before loading into memory.
+- `continueOnFail` is supported: failing items return `{ "error": "<HiAPI message>", "taskId": "..." }` (task ID included once the task exists) and the workflow keeps running.
 - The node can be used as a tool by the AI Agent node (`usableAsTool`).
 
 ## Models and pricing
 
 The model dropdown and the supported inputs come from the public catalog at <https://hiapi.ai/docs/models.json>, which is updated whenever HiAPI adds a model — no node upgrade needed. The node filters to `availability: online` and `protocol: tasks`.
 
-This package bundles a snapshot (`nodes/HiApi/models.snapshot.json`) used only when the catalog cannot be fetched. Refresh it with:
+At execution time the node also uses the live catalog to decide where prompt/text and uploaded images go, so newly listed models work without a new release. This package bundles a snapshot (`nodes/HiApi/models.snapshot.json`) that is only used when the catalog cannot be fetched; refresh it before a release with:
 
 ```bash
 npm run models:snapshot
@@ -140,7 +159,7 @@ npm run dev        # n8n-node dev (n8n with this node linked)
 
 HiAPI 是一个统一的异步生成接口：图片、视频、音频、3D 和文本模型都走 `POST /v1/tasks`，用任务号取结果。这个 n8n 社区节点把整套流程包成三个操作：
 
-- **Create Task**：选模型（下拉列表实时来自 HiAPI 公开模型清单，显示分类和起价）、填提示词，其余参数用 `Input Parameters (JSON)` 传。可以打开 **Wait for Completion** 直接等结果，也可以关掉、拿任务号稍后用 **Get Task** 取。
+- **Create Task**：选模型（下拉列表实时来自 HiAPI 公开模型清单，显示分类和起价）、填提示词，其余参数用 `Input Parameters (JSON)` 传。可以打开 **Wait for Completion** 直接等结果，也可以关掉、拿任务号稍后用 **Get Task** 取。图片是 n8n 二进制数据时，把字段名（如 `data`，多张用逗号分隔）填进 **Input Image Binary Property**，节点会先免费上传到 HiAPI 再自动填进该模型的图片字段（数组字段收全部图片，单图字段按顺序各取一张；`Input Parameters` 里已经写的值不会被覆盖）。
 - **Get Task**：按任务号查状态与结果。
 - **Get Balance**：查账户余额，免费。
 
@@ -148,10 +167,10 @@ HiAPI 是一个统一的异步生成接口：图片、视频、音频、3D 和�
 
 要点：
 
-- 结果文件勾选 **Download Result Files** 会下载成 n8n 二进制数据；HiAPI 的临时链接会过期，需要长期保留时请打开。
-- 每次生成都会生成独立的 `Idempotency-Key`，网络重试不会重复提交、重复扣费；状态轮询遇到短暂断网会继续等，不会直接判失败。
+- 结果文件勾选 **Download Result Files** 会下载成 n8n 二进制数据；HiAPI 的临时链接会过期，需要长期保留时请打开。**Max Download Size (MB)** 默认 200，超限的文件只保留 URL（写进 `skippedDownloads`），避免大视频把 n8n 内存打爆。
+- 幂等：`Idempotency-Key` 由执行 ID、节点名、item 序号和 run 序号派生（SHA-256 前 32 位）。n8n 的 **Retry On Fail**、同一次执行内的重试和节点内部 HTTP 重试都复用同一个 key，HiAPI 会按原任务重放，不会重复扣费；手动重跑或「重试执行」是新执行 = 新生成、会重新计费（可用 **Idempotency Key** 字段手动指定）。拿不到执行 ID 时退回随机 UUID。实际使用的 key 会输出为 `idempotencyKey`。
 - 超时不判失败：会返回当前状态、任务号和提示，稍后用任务号仍能取回结果。
-- 失败信息直接透出 HiAPI 的 `error.message`；支持 `continueOnFail`。
+- 失败信息直接透出 HiAPI 的 `error.message`；支持 `continueOnFail`，任务已创建时错误 item 仍带 `taskId`。
 - 计费按 HiAPI 官网实时价格从你的 HiAPI 账户扣除，下拉里的价格是模型的起价。
 - 可作为 AI Agent 的 tool 使用。
 

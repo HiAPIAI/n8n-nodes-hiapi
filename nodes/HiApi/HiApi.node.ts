@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type {
 	IBinaryKeyData,
@@ -12,14 +12,21 @@ import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workf
 
 import {
 	DEFAULT_POLL_INTERVAL_SECONDS,
+	DownloadTooLargeError,
 	downloadFile,
 	getBaseUrl,
 	getTask,
 	hiApiRequest,
 	toNodeApiError,
+	uploadFile,
 	waitForTask,
 } from './generic/api';
-import { getDefaultTimeoutMinutes, getPromptFieldName } from './generic/catalog';
+import {
+	applyImageUrls,
+	getDefaultTimeoutMinutes,
+	getPromptFieldName,
+	resolveModel,
+} from './generic/catalog';
 import { loadOptions } from './methods/loadOptions';
 import type { HiApiTaskData } from './generic/types';
 
@@ -29,8 +36,22 @@ interface CreateTaskResponse {
 	taskId?: string;
 }
 
+interface CreateTaskHttpResponse {
+	body?: CreateTaskResponse;
+	headers?: Record<string, string>;
+	statusCode?: number;
+}
+
+function isReplay(headers: Record<string, string> | undefined): boolean {
+	if (!headers) return false;
+	const key = Object.keys(headers).find((name) => name.toLowerCase() === 'idempotent-replay');
+	return key !== undefined && String(headers[key] ?? '').length > 0;
+}
+
 const TASK_ID_DESCRIPTION =
 	'HiAPI task ID returned by Create Task. Tasks are kept by HiAPI, so you can always fetch the result later.';
+
+const DEFAULT_MAX_DOWNLOAD_MB = 200;
 
 export class HiApi implements INodeType {
 	description: INodeTypeDescription = {
@@ -108,10 +129,40 @@ export class HiApi implements INodeType {
 				},
 				default: '',
 				description:
-					'What to generate. Sent as the "prompt" input (or "text" for speech models). Leave empty to pass everything through Input Parameters.',
+					'What to generate. Sent as the "prompt" input, or as "text" for speech models. Models without a prompt/text input (background removal, try-on, upscale, …) simply ignore it. Leave empty to pass everything through Input Parameters.',
 				displayOptions: {
 					show: {
 						operation: ['createTask'],
+					},
+				},
+			},
+			{
+				displayName: 'Input Image Binary Property',
+				name: 'imageBinaryProperties',
+				type: 'string',
+				default: '',
+				placeholder: 'data',
+				description:
+					'Comma-separated binary properties of the input item (for example "data" or "image1,image2"). Every file is uploaded to HiAPI (free) and filled into the image input fields of the selected model; values in Input Parameters are kept. Only models that declare an image field accept images.',
+				displayOptions: {
+					show: {
+						operation: ['createTask'],
+					},
+				},
+			},
+			{
+				displayName: 'Max Download Size (MB)',
+				name: 'maxDownloadSizeMb',
+				type: 'number',
+				default: DEFAULT_MAX_DOWNLOAD_MB,
+				typeOptions: {
+					minValue: 0,
+				},
+				description:
+					'Skip downloading result files larger than this (0 = no limit). Skipped files stay available as URLs in the output. Videos can be hundreds of MB, so the default keeps n8n workers safe.',
+				displayOptions: {
+					show: {
+						operation: ['createTask', 'getTask'],
 					},
 				},
 			},
@@ -175,6 +226,14 @@ export class HiApi implements INodeType {
 						description: 'HiAPI will POST the finished task to this URL as well',
 					},
 					{
+						displayName: 'Idempotency Key',
+						name: 'idempotencyKey',
+						type: 'string',
+						default: '',
+						description:
+							'Optional override for the generated Idempotency-Key. By default the key is derived from the execution ID, node name, item index and run index, so n8n retries and Retry On Fail reuse the same key (HiAPI replays the original task instead of charging twice).',
+					},
+					{
 						displayName: 'Input Parameters (JSON)',
 						name: 'inputJson',
 						type: 'json',
@@ -188,7 +247,7 @@ export class HiApi implements INodeType {
 						type: 'number',
 						default: DEFAULT_POLL_INTERVAL_SECONDS,
 						typeOptions: {
-							minValue: 0.5,
+							minValue: 0.2,
 						},
 						description: 'How often to check the task status while waiting',
 					},
@@ -212,22 +271,29 @@ export class HiApi implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
+		const executionId = getExecutionIdSafe(this);
 
 		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+			let taskIdInFlight: string | undefined;
 			try {
 				const operation = this.getNodeParameter('operation', itemIndex) as string;
 
 				if (operation === 'getBalance') {
-					returnData.push(await getBalance(this));
+					const item = await getBalance(this);
+					returnData.push({ ...item, pairedItem: { item: itemIndex } });
 					continue;
 				}
 
 				if (operation === 'getTask') {
-					returnData.push(await fetchAndFormatTask(this, itemIndex));
+					const item = await fetchAndFormatTask(this, itemIndex);
+					returnData.push({ ...item, pairedItem: { item: itemIndex } });
 					continue;
 				}
 
-				returnData.push(await createTask(this, itemIndex));
+				const item = await createTask(this, itemIndex, executionId, (taskId) => {
+					taskIdInFlight = taskId;
+				});
+				returnData.push({ ...item, pairedItem: { item: itemIndex } });
 			} catch (error) {
 				const nodeError =
 					error instanceof NodeApiError || error instanceof NodeOperationError
@@ -236,7 +302,12 @@ export class HiApi implements INodeType {
 
 				if (this.continueOnFail()) {
 					returnData.push({
-						json: { error: nodeError.message },
+						// Keep the task ID when the task was already created and paid
+						// for, so downstream nodes can still fetch its result.
+						json: {
+							error: nodeError.message,
+							...(taskIdInFlight ? { taskId: taskIdInFlight } : {}),
+						},
 						pairedItem: { item: itemIndex },
 					});
 					continue;
@@ -248,6 +319,49 @@ export class HiApi implements INodeType {
 
 		return [returnData];
 	}
+}
+
+/**
+ * Stable Idempotency-Key for one generation: the same execution, node, item and
+ * run always maps to the same key, so n8n's Retry On Fail (and our own HTTP
+ * retries) replay the original task instead of paying twice. A new execution
+ * (manual re-run, retry of the whole workflow) means a new generation.
+ * Falls back to a random UUID when n8n exposes no execution ID (single-step
+ * manual tests).
+ */
+export function resolveIdempotencyKey(
+	context: IExecuteFunctions,
+	itemIndex: number,
+	override?: unknown,
+): string {
+	const explicit = typeof override === 'string' ? override.trim() : '';
+	if (explicit) return explicit;
+
+	const executionId = getExecutionIdSafe(context);
+	if (!executionId) return randomUUID();
+
+	const seed = [
+		executionId,
+		context.getNode().name,
+		String(itemIndex),
+		String(getRunIndexSafe(context)),
+	].join('|');
+	return createHash('sha256').update(seed).digest('hex').slice(0, 32);
+}
+
+function getExecutionIdSafe(context: IExecuteFunctions): string | undefined {
+	try {
+		const executionId = context.getExecutionId();
+		return typeof executionId === 'string' && executionId.length > 0 ? executionId : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** n8n keeps the run index on the execute context but does not type it. */
+function getRunIndexSafe(context: IExecuteFunctions): number {
+	const value = (context as unknown as { runIndex?: unknown }).runIndex;
+	return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
 async function getBalance(context: IExecuteFunctions): Promise<INodeExecutionData> {
@@ -262,7 +376,12 @@ async function getBalance(context: IExecuteFunctions): Promise<INodeExecutionDat
 	return { json: data };
 }
 
-async function createTask(context: IExecuteFunctions, itemIndex: number): Promise<INodeExecutionData> {
+async function createTask(
+	context: IExecuteFunctions,
+	itemIndex: number,
+	executionId: string | undefined,
+	onTaskCreated: (taskId: string) => void,
+): Promise<INodeExecutionData> {
 	const model = String(context.getNodeParameter('model', itemIndex) ?? '').trim();
 	if (!model) {
 		throw new NodeOperationError(context.getNode(), 'Please select a HiAPI model', { itemIndex });
@@ -271,9 +390,50 @@ async function createTask(context: IExecuteFunctions, itemIndex: number): Promis
 	const prompt = String(context.getNodeParameter('prompt', itemIndex, '') ?? '');
 	const waitForCompletion = Boolean(context.getNodeParameter('waitForCompletion', itemIndex, true));
 	const downloadBinary = Boolean(context.getNodeParameter('downloadBinary', itemIndex, false));
+	const maxDownloadMb = Number(context.getNodeParameter('maxDownloadSizeMb', itemIndex, DEFAULT_MAX_DOWNLOAD_MB));
+	const imageProperties = String(
+		context.getNodeParameter('imageBinaryProperties', itemIndex, '') ?? '',
+	);
 	const additional = (context.getNodeParameter('additionalFields', itemIndex, {}) ?? {}) as IDataObject;
+	const baseUrl = getBaseUrl(context);
 
-	const input = buildTaskInput(context, itemIndex, model, prompt, additional.inputJson);
+	// Live catalog first: new models must map prompt/text/image fields correctly
+	// even before the bundled snapshot is refreshed.
+	const catalogModel = await resolveModel(context, model);
+	const input = buildTaskInput(
+		context,
+		itemIndex,
+		getPromptFieldName(catalogModel),
+		prompt,
+		additional.inputJson,
+	);
+
+	let uploadedImages: string[] = [];
+	if (imageProperties.trim()) {
+		uploadedImages = await uploadBinaryImages(context, itemIndex, imageProperties, baseUrl);
+
+		if (!catalogModel) {
+			throw new NodeOperationError(
+				context.getNode(),
+				`Model "${model}" was not found in the HiAPI catalog, so binary images cannot be mapped`,
+				{ itemIndex, description: 'Pass image URLs through Input Parameters instead.' },
+			);
+		}
+
+		const { filledFields } = applyImageUrls(input, catalogModel, uploadedImages);
+		if (filledFields.length === 0) {
+			throw new NodeOperationError(
+				context.getNode(),
+				`${model} has no free image input field for the uploaded files`,
+				{
+					itemIndex,
+					description:
+						'Image fields already set through Input Parameters are never overwritten. Remove them or upload images only for models with an image input.',
+				},
+			);
+		}
+	}
+
 	const body: IDataObject = { model, input };
 
 	const callbackUrl = String(additional.callbackUrl ?? '').trim();
@@ -281,16 +441,27 @@ async function createTask(context: IExecuteFunctions, itemIndex: number): Promis
 		body.callback = { url: callbackUrl };
 	}
 
-	const response = await hiApiRequest<CreateTaskResponse>(context, {
+	const idempotencyKey = resolveIdempotencyKey(context, itemIndex, additional.idempotencyKey);
+	const httpResponse = await hiApiRequest<CreateTaskHttpResponse>(context, {
 		method: 'POST',
-		baseUrl: getBaseUrl(context),
+		baseUrl,
 		path: '/v1/tasks',
 		body,
-		// One key per generation; retries inside this request reuse it, so a
-		// flaky connection can never create (and charge) two tasks.
-		headers: { 'idempotency-key': randomUUID() },
+		// Retries inside this request and n8n's Retry On Fail reuse this key,
+		// so a flaky connection can never create (and charge) two tasks.
+		headers: { 'idempotency-key': idempotencyKey },
 		timeoutMs: 60000,
+		returnFullResponse: true,
 	});
+	const response = httpResponse?.body ?? (httpResponse as unknown as CreateTaskResponse);
+	const replayed = isReplay(httpResponse?.headers);
+
+	if (response?.code !== undefined && Number(response.code) !== 200) {
+		throw new NodeOperationError(context.getNode(), 'HiAPI rejected the task request', {
+			itemIndex,
+			description: `Response: ${JSON.stringify(response).slice(0, 300)}`,
+		});
+	}
 
 	const taskId = response?.data?.taskId ?? response?.taskId;
 	if (!taskId) {
@@ -299,6 +470,7 @@ async function createTask(context: IExecuteFunctions, itemIndex: number): Promis
 			description: `Response: ${JSON.stringify(response).slice(0, 300)}`,
 		});
 	}
+	onTaskCreated(taskId);
 
 	if (!waitForCompletion) {
 		return {
@@ -306,6 +478,9 @@ async function createTask(context: IExecuteFunctions, itemIndex: number): Promis
 				taskId,
 				status: response?.data?.status ?? 'queued',
 				model,
+				idempotencyKey,
+				replayed,
+				...(uploadedImages.length > 0 ? { uploadedImages } : {}),
 			},
 		};
 	}
@@ -313,25 +488,35 @@ async function createTask(context: IExecuteFunctions, itemIndex: number): Promis
 	const timeoutMinutes =
 		Number(additional.timeoutMinutes) > 0
 			? Number(additional.timeoutMinutes)
-			: getDefaultTimeoutMinutes(model);
+			: getDefaultTimeoutMinutes(catalogModel);
 	const pollIntervalSeconds =
 		Number(additional.pollIntervalSeconds) > 0
 			? Number(additional.pollIntervalSeconds)
 			: DEFAULT_POLL_INTERVAL_SECONDS;
 
-	const result = await waitForTask(context, getBaseUrl(context), taskId, {
+	const result = await waitForTask(context, baseUrl, taskId, {
 		timeoutMinutes,
 		pollIntervalSeconds,
 	});
 
-	throwIfTaskFailed(context, taskId, result.data);
+	throwIfTaskFailed(context, taskId, result.data, replayed);
 
-	const item = await buildTaskItem(context, result.data, taskId, downloadBinary);
+	const item = await buildTaskItem(
+		context,
+		result.data,
+		taskId,
+		downloadBinary,
+		maxDownloadMb,
+	);
+	item.json.idempotencyKey = idempotencyKey;
+	if (replayed) item.json.replayed = true;
+	if (uploadedImages.length > 0) item.json.uploadedImages = uploadedImages;
 	item.json.elapsedSeconds = Math.round(result.elapsedSeconds * 10) / 10;
 
 	if (result.timedOut) {
 		item.json.timedOut = true;
-		item.json.hint = `Task ${taskId} is still "${result.data.status}" after ${timeoutMinutes} minutes. It keeps running on HiAPI; use Get Task with this task ID to fetch the result later.`;
+		const cause = result.lastError ? ` (last polling error: ${result.lastError})` : '';
+		item.json.hint = `Task ${taskId} is still "${result.data.status}" after ${timeoutMinutes} minutes${cause}. It keeps running on HiAPI; use Get Task with this task ID to fetch the result later.`;
 	}
 
 	return item;
@@ -347,16 +532,70 @@ async function fetchAndFormatTask(
 	}
 
 	const downloadBinary = Boolean(context.getNodeParameter('downloadBinary', itemIndex, false));
+	const maxDownloadMb = Number(
+		context.getNodeParameter('maxDownloadSizeMb', itemIndex, DEFAULT_MAX_DOWNLOAD_MB),
+	);
 	const data = await getTask(context, getBaseUrl(context), taskId);
 	throwIfTaskFailed(context, taskId, data);
 
-	return buildTaskItem(context, data, taskId, downloadBinary);
+	return buildTaskItem(context, data, taskId, downloadBinary, maxDownloadMb);
+}
+
+async function uploadBinaryImages(
+	context: IExecuteFunctions,
+	itemIndex: number,
+	propertyList: string,
+	baseUrl: string,
+): Promise<string[]> {
+	const properties = propertyList
+		.split(',')
+		.map((property) => property.trim())
+		.filter((property) => property.length > 0);
+	if (properties.length === 0) return [];
+
+	const item = context.getInputData()[itemIndex];
+	const binary = item?.binary ?? {};
+	const available = Object.keys(binary);
+	const urls: string[] = [];
+
+	for (const property of properties) {
+		const descriptor = binary[property];
+		if (!descriptor) {
+			throw new NodeOperationError(
+				context.getNode(),
+				`Binary property "${property}" was not found on item ${itemIndex + 1}`,
+				{
+					itemIndex,
+					description: available.length
+						? `Available binary properties: ${available.join(', ')}`
+						: 'The input item has no binary data at all.',
+				},
+			);
+		}
+
+		let buffer: Buffer;
+		try {
+			buffer = await context.helpers.getBinaryDataBuffer(itemIndex, property);
+		} catch (error) {
+			throw toNodeApiError(context, error, `Could not read binary property "${property}"`);
+		}
+
+		urls.push(
+			await uploadFile(context, baseUrl, {
+				buffer,
+				fileName: descriptor.fileName ?? `${property}.bin`,
+				mimeType: descriptor.mimeType ?? 'application/octet-stream',
+			}),
+		);
+	}
+
+	return urls;
 }
 
 function buildTaskInput(
 	context: IExecuteFunctions,
 	itemIndex: number,
-	model: string,
+	promptField: string | undefined,
 	prompt: string,
 	rawInput: unknown,
 ): IDataObject {
@@ -385,9 +624,8 @@ function buildTaskInput(
 		}
 	}
 
-	const promptField = getPromptFieldName(model);
 	const trimmedPrompt = prompt.trim();
-	if (trimmedPrompt) {
+	if (promptField && trimmedPrompt) {
 		input[promptField] = prompt;
 	}
 
@@ -398,6 +636,7 @@ function throwIfTaskFailed(
 	context: IExecuteFunctions,
 	taskId: string,
 	data: HiApiTaskData,
+	replayed = false,
 ): void {
 	if (data.status !== 'fail') return;
 
@@ -405,7 +644,9 @@ function throwIfTaskFailed(
 	const code = data.error?.code;
 	throw new NodeApiError(context.getNode(), data as never, {
 		message,
-		description: `HiAPI task ${taskId} failed${code ? ` (${code})` : ''}`,
+		description: `HiAPI task ${taskId} failed${code ? ` (${code})` : ''}${
+			replayed ? ' · replayed from an earlier request with the same Idempotency-Key' : ''
+		}`,
 	});
 }
 
@@ -414,6 +655,7 @@ async function buildTaskItem(
 	data: HiApiTaskData,
 	taskId: string,
 	downloadBinary: boolean,
+	maxDownloadMb = 0,
 ): Promise<INodeExecutionData> {
 	const outputs = Array.isArray(data.output) ? data.output : [];
 	const json: IDataObject = {
@@ -425,15 +667,26 @@ async function buildTaskItem(
 	const item: INodeExecutionData = { json };
 	if (!downloadBinary) return item;
 
+	const maxBytes = maxDownloadMb > 0 ? maxDownloadMb * 1024 * 1024 : 0;
 	const binary: IBinaryKeyData = {};
+	const skipped: IDataObject[] = [];
 	for (let index = 0; index < outputs.length; index++) {
 		const url = outputs[index]?.url;
 		if (typeof url !== 'string' || url.length === 0) continue;
 
 		let file;
 		try {
-			file = await downloadFile(context, url, index, data.model ?? taskId);
+			file = await downloadFile(context, url, index, data.model ?? taskId, maxBytes);
 		} catch (error) {
+			if (error instanceof DownloadTooLargeError) {
+				skipped.push({
+					url,
+					sizeBytes: error.sizeBytes,
+					limitBytes: error.limitBytes,
+					reason: 'larger than Max Download Size',
+				});
+				continue;
+			}
 			throw toNodeApiError(context, error, `Could not download ${url}`);
 		}
 
@@ -447,6 +700,9 @@ async function buildTaskItem(
 
 	if (Object.keys(binary).length > 0) {
 		item.binary = binary;
+	}
+	if (skipped.length > 0) {
+		json.skippedDownloads = skipped;
 	}
 
 	return item;

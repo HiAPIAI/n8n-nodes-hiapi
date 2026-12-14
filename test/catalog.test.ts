@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatModelOption, formatModelPrice, selectUsableModels } from '../nodes/HiApi/generic/catalog';
+import {
+	applyImageUrls,
+	formatModelOption,
+	formatModelPrice,
+	getImageFields,
+	getPromptFieldName,
+	isImageField,
+	selectUsableModels,
+} from '../nodes/HiApi/generic/catalog';
 import { getModels } from '../nodes/HiApi/methods/loadOptions';
 import { createLoadOptionsContext } from './helpers/context';
 
@@ -27,6 +35,7 @@ describe('HiAPI model catalog', () => {
 			'from $1.50 per video',
 		);
 		expect(formatModelPrice({ id: 'a' })).toBe('price on hiapi.ai');
+		expect(formatModelPrice({ id: 'a', pricing: { from: 0, unit: 'per image' } })).toBe('free');
 	});
 
 	it('keeps only online task models', () => {
@@ -79,5 +88,74 @@ describe('HiAPI model catalog', () => {
 			value: 'brand-new/model',
 			name: '[VIDEO] Brand New — from $0.05 per second',
 		});
+	});
+});
+
+describe('HiAPI image field mapping', () => {
+	it('accepts picture URL fields and rejects video, audio and prompt lookalikes', () => {
+		expect(isImageField({ name: 'image_urls', type: 'string[]' })).toBe(true);
+		expect(isImageField({ name: 'input_urls', type: 'string[]' })).toBe(true);
+		expect(isImageField({ name: 'first_frame_url', type: 'string' })).toBe(true);
+		expect(isImageField({ name: 'reference_image', type: 'string' })).toBe(true);
+		expect(isImageField({ name: 'mask_url', type: 'string' })).toBe(true);
+		expect(isImageField({ name: 'video_url', type: 'string' })).toBe(false);
+		expect(isImageField({ name: 'audio_url', type: 'string' })).toBe(false);
+		expect(isImageField({ name: 'reference_video_urls', type: 'string[]' })).toBe(false);
+		expect(isImageField({ name: 'image_prompt', type: 'string' })).toBe(false);
+		expect(isImageField({ name: 'image_size', type: 'string' })).toBe(false);
+		expect(isImageField({ name: 'image_url', type: 'integer' })).toBe(false);
+	});
+
+	it('puts required image fields first, then catalog order', () => {
+		const model = {
+			id: 'demo/model',
+			input: [
+				{ name: 'first_frame_url', type: 'string' },
+				{ name: 'reference_image_urls', type: 'string[]', required: true },
+			],
+		};
+
+		expect(getImageFields(model).map((field) => field.name)).toEqual([
+			'reference_image_urls',
+			'first_frame_url',
+		]);
+	});
+
+	it('fills image fields without overwriting user JSON values', () => {
+		const model = {
+			id: 'demo/model',
+			input: [
+				{ name: 'image_urls', type: 'string[]' },
+				{ name: 'mask_url', type: 'string' },
+			],
+		};
+		const input: Record<string, unknown> = { mask_url: 'https://user.example/mask.png' };
+
+		const result = applyImageUrls(input, model, ['https://cdn/1.png', 'https://cdn/2.png']);
+
+		expect(result.filledFields).toEqual(['image_urls']);
+		expect(result.unusedUrls).toEqual([]);
+		expect(input).toEqual({
+			image_urls: ['https://cdn/1.png', 'https://cdn/2.png'],
+			mask_url: 'https://user.example/mask.png',
+		});
+	});
+
+	it('picks the prompt field per model and leaves it undefined when the model has none', () => {
+		expect(
+			getPromptFieldName({ id: 'a', input: [{ name: 'text', type: 'string' }] }),
+		).toBe('text');
+		expect(
+			getPromptFieldName({
+				id: 'b',
+				input: [
+					{ name: 'prompt', type: 'string' },
+					{ name: 'text', type: 'string' },
+				],
+			}),
+		).toBe('prompt');
+		expect(
+			getPromptFieldName({ id: 'c', input: [{ name: 'image_url', type: 'string' }] }),
+		).toBeUndefined();
 	});
 });

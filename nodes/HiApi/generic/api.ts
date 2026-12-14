@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type { IExecuteFunctions } from 'n8n-workflow';
 import { NodeApiError, NodeOperationError, sleep } from 'n8n-workflow';
 
@@ -20,6 +22,13 @@ const RETRYABLE_NETWORK_CODES = new Set([
 	'UND_ERR_SOCKET',
 ]);
 
+/** n8n sometimes stores HTTP status as a string ("500") or a network code. */
+function toHttpCodeNumber(value: unknown): number | undefined {
+	if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+	if (typeof value === 'string' && /^\d{3}$/.test(value.trim())) return Number(value);
+	return undefined;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 }
@@ -39,10 +48,10 @@ export function getHttpCode(error: unknown): number | undefined {
 	const record = asRecord(error);
 	if (!record) return undefined;
 	const direct = record.httpCode ?? record.statusCode ?? record.status;
-	if (typeof direct === 'number') return direct;
+	const numericDirect = toHttpCodeNumber(direct);
+	if (numericDirect !== undefined) return numericDirect;
 	const response = asRecord(record.response);
-	const fromResponse = response?.status ?? response?.statusCode;
-	return typeof fromResponse === 'number' ? fromResponse : undefined;
+	return toHttpCodeNumber(response?.status ?? response?.statusCode);
 }
 
 function getErrorBody(error: unknown): unknown {
@@ -120,6 +129,8 @@ export interface HiApiRequestOptions {
 	headers?: Record<string, string>;
 	timeoutMs?: number;
 	retries?: number;
+	/** Return `{ body, headers, statusCode }` instead of only the parsed body. */
+	returnFullResponse?: boolean;
 }
 
 /**
@@ -148,6 +159,7 @@ export async function hiApiRequest<T>(
 					timeout: timeoutMs,
 					headers: { accept: 'application/json', ...headers },
 					...(body === undefined ? {} : { body }),
+					...(options.returnFullResponse ? { returnFullResponse: true } : {}),
 				},
 			)) as T;
 		} catch (error) {
@@ -181,7 +193,12 @@ export interface TaskPollingResult {
 	timedOut: boolean;
 	elapsedSeconds: number;
 	polls: number;
+	/** Last transient polling error, when the wait budget ran out while polling was failing. */
+	lastError?: string;
 }
+
+/** Grace period after creation in which a 404 just means "not visible yet". */
+const CREATE_READ_GRACE_MS = 30_000;
 
 /** Polls until the task is finished (success/fail) or the wait budget runs out. */
 export async function waitForTask(
@@ -207,16 +224,30 @@ export async function waitForTask(
 			consecutiveErrors = 0;
 		} catch (error) {
 			consecutiveErrors++;
-			// Long video polls should survive a short network wobble; give up
-			// only after repeated failures or when the error is not transient.
-			if (consecutiveErrors > 3 || !isRetryableError(error)) {
-				throw toNodeApiError(context, error, `Could not read the status of task ${taskId}`);
+			const elapsedMs = Date.now() - startedAt;
+			// A freshly created task can briefly 404 on a read-after-write lag,
+			// and long polls should survive a short network wobble.
+			const transient =
+				isRetryableError(error) ||
+				(getHttpCode(error) === 404 && elapsedMs < CREATE_READ_GRACE_MS);
+
+			if (consecutiveErrors <= 4 && transient) {
+				if (Date.now() + pollIntervalMs <= deadline) {
+					await sleep(pollIntervalMs, context.getExecutionCancelSignal?.());
+					continue;
+				}
+				// Budget is gone: report a timeout instead of a failure, the task
+				// still exists on HiAPI.
+				return {
+					data: lastData ?? { taskId, status: 'unknown' },
+					timedOut: true,
+					elapsedSeconds: elapsedMs / 1000,
+					polls,
+					lastError: extractHiApiError(error).message,
+				};
 			}
-			if (Date.now() + pollIntervalMs > deadline) {
-				throw toNodeApiError(context, error, `Could not read the status of task ${taskId}`);
-			}
-			await sleep(pollIntervalMs, context.getExecutionCancelSignal?.());
-			continue;
+
+			throw toNodeApiError(context, error, `Could not read the status of task ${taskId}`);
 		}
 
 		polls++;
@@ -287,6 +318,111 @@ function guessExtension(mimeType: string | undefined, url: string): string | und
 	return undefined;
 }
 
+export class DownloadTooLargeError extends Error {
+	constructor(
+		public readonly sizeBytes: number,
+		public readonly limitBytes: number,
+	) {
+		super(`File is ${(sizeBytes / 1024 / 1024).toFixed(1)} MB, above the ${(limitBytes / 1024 / 1024).toFixed(1)} MB download limit`);
+		this.name = 'DownloadTooLargeError';
+	}
+}
+
+export interface UploadFileInput {
+	buffer: Buffer;
+	fileName: string;
+	mimeType: string;
+}
+
+/**
+ * Builds a single-part multipart body. Done by hand because community nodes
+ * cannot depend on `form-data` at runtime (the host keeps it in its own tree).
+ */
+function buildMultipartBody(file: UploadFileInput): { body: Buffer; contentType: string } {
+	const boundary = `----hiapi${randomUUID().replace(/-/g, '')}`;
+	const safeName = (file.fileName || 'upload.bin').replace(/[\r\n"\\]/g, '_');
+	const mimeType = file.mimeType || 'application/octet-stream';
+	const head = Buffer.from(
+		`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: ${mimeType}\r\n\r\n`,
+		'utf8',
+	);
+	const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+	return { body: Buffer.concat([head, file.buffer, tail]), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/**
+ * Uploads one file to `POST /v1/uploads` (free) and returns its public URL.
+ * Uploads are authenticated; result downloads are not.
+ */
+export async function uploadFile(
+	context: IExecuteFunctions,
+	baseUrl: string,
+	file: UploadFileInput,
+): Promise<string> {
+	const { body, contentType } = buildMultipartBody(file);
+	const url = `${baseUrl.replace(/\/+$/, '')}/v1/uploads`;
+	let lastError: unknown;
+	let response: { url?: string; data?: { url?: string } } | undefined;
+
+	for (let attempt = 0; attempt <= 2; attempt++) {
+		try {
+			response = (await context.helpers.httpRequestWithAuthentication.call(
+				context,
+				'hiApiApi',
+				{
+					method: 'POST',
+					url,
+					headers: { accept: 'application/json', 'content-type': contentType },
+					body,
+					json: true,
+					timeout: 120000,
+				},
+			)) as { url?: string; data?: { url?: string } };
+			break;
+		} catch (error) {
+			lastError = error;
+			if (attempt === 2 || !isRetryableError(error)) break;
+			await sleep(1000 * (attempt + 1), context.getExecutionCancelSignal?.());
+		}
+	}
+
+	if (!response) {
+		throw toNodeApiError(context, lastError, 'Could not upload the file to HiAPI');
+	}
+
+	const publicUrl = response.url ?? response.data?.url;
+	if (typeof publicUrl !== 'string' || !/^https?:\/\//.test(publicUrl)) {
+		throw new NodeOperationError(context.getNode(), 'HiAPI upload returned no file URL', {
+			description: `Response: ${JSON.stringify(response).slice(0, 300)}`,
+		});
+	}
+
+	return publicUrl;
+}
+
+/** Best-effort size probe (HEAD) so huge videos never land in memory. */
+async function probeContentLength(
+	context: IExecuteFunctions,
+	url: string,
+): Promise<number | undefined> {
+	try {
+		const response = (await context.helpers.httpRequest({
+			method: 'HEAD',
+			url,
+			returnFullResponse: true,
+			ignoreHttpStatusErrors: true,
+			timeout: 30000,
+		})) as { statusCode?: number; headers?: Record<string, string> };
+
+		const status = Number(response?.statusCode ?? 0);
+		if (status >= 400) return undefined;
+		const length = Number(response?.headers?.['content-length']);
+		return Number.isFinite(length) && length > 0 ? length : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export interface DownloadedFile {
 	buffer: Buffer;
 	mimeType: string;
@@ -300,7 +436,15 @@ export async function downloadFile(
 	url: string,
 	index: number,
 	namePrefix = 'hiapi',
+	maxBytes = 0,
 ): Promise<DownloadedFile> {
+	if (maxBytes > 0) {
+		const size = await probeContentLength(context, url);
+		if (size !== undefined && size > maxBytes) {
+			throw new DownloadTooLargeError(size, maxBytes);
+		}
+	}
+
 	const slug = namePrefix
 		.toLowerCase()
 		.replace(/[^a-z0-9]+/g, '-')
@@ -338,5 +482,5 @@ export async function downloadFile(
 		}
 	}
 
-	throw lastError;
+	throw toNodeApiError(context, lastError, `Could not download ${url}`);
 }

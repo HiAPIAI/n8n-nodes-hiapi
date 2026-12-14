@@ -40,7 +40,9 @@ export class HiApiApi implements ICredentialType {
 
 	test: ICredentialTestRequest = {
 		request: {
-			baseURL: '={{$credentials.baseUrl}}',
+			// Same fallback and trailing-slash handling as the node itself.
+			baseURL:
+				'={{ ($credentials.baseUrl || "https://api.hiapi.sh").trim().replace(/\\/+$/, "") }}',
 			url: '/v1/account/balance',
 			method: 'GET',
 		},
