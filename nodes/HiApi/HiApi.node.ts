@@ -14,11 +14,12 @@ import {
 	DEFAULT_POLL_INTERVAL_SECONDS,
 	DownloadTooLargeError,
 	downloadFile,
+	extractHiApiError,
 	getBaseUrl,
 	getTask,
 	hiApiRequest,
 	toNodeApiError,
-	uploadFile,
+	uploadFileCached,
 	waitForTask,
 } from './generic/api';
 import {
@@ -274,7 +275,7 @@ export class HiApi implements INodeType {
 		const executionId = getExecutionIdSafe(this);
 
 		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
-			let taskIdInFlight: string | undefined;
+			const progress: TaskProgress = {};
 			try {
 				const operation = this.getNodeParameter('operation', itemIndex) as string;
 
@@ -290,9 +291,7 @@ export class HiApi implements INodeType {
 					continue;
 				}
 
-				const item = await createTask(this, itemIndex, executionId, (taskId) => {
-					taskIdInFlight = taskId;
-				});
+				const item = await createTask(this, itemIndex, executionId, progress);
 				returnData.push({ ...item, pairedItem: { item: itemIndex } });
 			} catch (error) {
 				const nodeError =
@@ -302,11 +301,14 @@ export class HiApi implements INodeType {
 
 				if (this.continueOnFail()) {
 					returnData.push({
-						// Keep the task ID when the task was already created and paid
-						// for, so downstream nodes can still fetch its result.
+						// Keep the task ID and key when the task was already created
+						// and paid for, so downstream nodes can still fetch it.
 						json: {
 							error: nodeError.message,
-							...(taskIdInFlight ? { taskId: taskIdInFlight } : {}),
+							...(progress.taskId ? { taskId: progress.taskId } : {}),
+							...(progress.idempotencyKey
+								? { idempotencyKey: progress.idempotencyKey }
+								: {}),
 						},
 						pairedItem: { item: itemIndex },
 					});
@@ -376,11 +378,16 @@ async function getBalance(context: IExecuteFunctions): Promise<INodeExecutionDat
 	return { json: data };
 }
 
+interface TaskProgress {
+	taskId?: string;
+	idempotencyKey?: string;
+}
+
 async function createTask(
 	context: IExecuteFunctions,
 	itemIndex: number,
 	executionId: string | undefined,
-	onTaskCreated: (taskId: string) => void,
+	progress: TaskProgress,
 ): Promise<INodeExecutionData> {
 	const model = String(context.getNodeParameter('model', itemIndex) ?? '').trim();
 	if (!model) {
@@ -396,6 +403,8 @@ async function createTask(
 	);
 	const additional = (context.getNodeParameter('additionalFields', itemIndex, {}) ?? {}) as IDataObject;
 	const baseUrl = getBaseUrl(context);
+	const idempotencyKey = resolveIdempotencyKey(context, itemIndex, additional.idempotencyKey);
+	progress.idempotencyKey = idempotencyKey;
 
 	// Live catalog first: new models must map prompt/text/image fields correctly
 	// even before the bundled snapshot is refreshed.
@@ -410,7 +419,13 @@ async function createTask(
 
 	let uploadedImages: string[] = [];
 	if (imageProperties.trim()) {
-		uploadedImages = await uploadBinaryImages(context, itemIndex, imageProperties, baseUrl);
+		uploadedImages = await uploadBinaryImages(
+			context,
+			itemIndex,
+			imageProperties,
+			baseUrl,
+			idempotencyKey,
+		);
 
 		if (!catalogModel) {
 			throw new NodeOperationError(
@@ -441,18 +456,22 @@ async function createTask(
 		body.callback = { url: callbackUrl };
 	}
 
-	const idempotencyKey = resolveIdempotencyKey(context, itemIndex, additional.idempotencyKey);
-	const httpResponse = await hiApiRequest<CreateTaskHttpResponse>(context, {
-		method: 'POST',
-		baseUrl,
-		path: '/v1/tasks',
-		body,
-		// Retries inside this request and n8n's Retry On Fail reuse this key,
-		// so a flaky connection can never create (and charge) two tasks.
-		headers: { 'idempotency-key': idempotencyKey },
-		timeoutMs: 60000,
-		returnFullResponse: true,
-	});
+	let httpResponse: CreateTaskHttpResponse;
+	try {
+		httpResponse = await hiApiRequest<CreateTaskHttpResponse>(context, {
+			method: 'POST',
+			baseUrl,
+			path: '/v1/tasks',
+			body,
+			// Retries inside this request and n8n's Retry On Fail reuse this key,
+			// so a flaky connection can never create (and charge) two tasks.
+			headers: { 'idempotency-key': idempotencyKey },
+			timeoutMs: 60000,
+			returnFullResponse: true,
+		});
+	} catch (error) {
+		throw describeCreateError(context, itemIndex, error, idempotencyKey);
+	}
 	const response = httpResponse?.body ?? (httpResponse as unknown as CreateTaskResponse);
 	const replayed = isReplay(httpResponse?.headers);
 
@@ -470,7 +489,7 @@ async function createTask(
 			description: `Response: ${JSON.stringify(response).slice(0, 300)}`,
 		});
 	}
-	onTaskCreated(taskId);
+	progress.taskId = taskId;
 
 	if (!waitForCompletion) {
 		return {
@@ -541,11 +560,42 @@ async function fetchAndFormatTask(
 	return buildTaskItem(context, data, taskId, downloadBinary, maxDownloadMb);
 }
 
+function describeCreateError(
+	context: IExecuteFunctions,
+	itemIndex: number,
+	error: unknown,
+	idempotencyKey: string,
+): Error {
+	const { message, code, httpCode } = extractHiApiError(error);
+	const text = `${message} ${code ?? ''}`.toLowerCase();
+	const idempotencyMismatch =
+		httpCode === 422 &&
+		(text.includes('idempot') || text.includes('hash') || text.includes('different body'));
+
+	if (idempotencyMismatch) {
+		return new NodeOperationError(
+			context.getNode(),
+			'This run already created a task (no double charge)',
+			{
+				itemIndex,
+				description: `Idempotency-Key: ${idempotencyKey}. HiAPI rejected the retried request because its body changed (for example the images were uploaded again and got new URLs). A task was already created for this run and you were NOT charged twice — look it up in the HiAPI console by time.`,
+			},
+		);
+	}
+
+	const suffix = httpCode === 409 ? ' · HiAPI is still processing the earlier request with this key' : '';
+	return new NodeApiError(context.getNode(), error as never, {
+		message: message && message !== 'Unknown HiAPI error' ? message : 'HiAPI request failed',
+		description: `Idempotency-Key: ${idempotencyKey}${suffix}${httpCode && httpCode !== 409 ? ` · HTTP ${httpCode}` : ''}`,
+	});
+}
+
 async function uploadBinaryImages(
 	context: IExecuteFunctions,
 	itemIndex: number,
 	propertyList: string,
 	baseUrl: string,
+	idempotencyKey: string,
 ): Promise<string[]> {
 	const properties = propertyList
 		.split(',')
@@ -581,7 +631,9 @@ async function uploadBinaryImages(
 		}
 
 		urls.push(
-			await uploadFile(context, baseUrl, {
+			// Cached per Idempotency-Key + bytes: Retry On Fail re-runs execute()
+			// and must submit the exact same body, not a freshly uploaded URL.
+			await uploadFileCached(context, baseUrl, idempotencyKey, {
 				buffer,
 				fileName: descriptor.fileName ?? `${property}.bin`,
 				mimeType: descriptor.mimeType ?? 'application/octet-stream',

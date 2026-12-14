@@ -1,9 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { HiApi } from '../nodes/HiApi/HiApi.node';
+import { clearUploadUrlCache } from '../nodes/HiApi/generic/api';
 import { createExecuteContext, httpError } from './helpers/context';
 
 const MODEL = 'flux-2-klein-4b/text-to-image';
+
+beforeEach(() => {
+	clearUploadUrlCache();
+});
 
 function createParams(overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
@@ -134,6 +139,65 @@ describe('HiAPI node - Create Task', () => {
 		expect(await postKeyFor('execution-a', 0, 'my-own-key')).toBe('my-own-key');
 	});
 
+	it('reuses the uploaded URL across Retry On Fail so the task body stays identical', async () => {
+		let uploads = 0;
+		const submitBody = async (): Promise<unknown> => {
+			const { context, calls } = createExecuteContext({
+				parameters: createParams({
+					model: 'flux-2-klein-4b/image-to-image',
+					prompt: 'recolor',
+					waitForCompletion: false,
+					imageBinaryProperties: 'data',
+					additionalFields: { pollIntervalSeconds: 0.2 },
+				}),
+				items: [
+					{ json: {}, binary: { data: { fileName: 'a.png', mimeType: 'image/png' } } } as never,
+				],
+				http: (call) => {
+					if (call.url.endsWith('/v1/uploads')) {
+						uploads += 1;
+						return { code: 200, data: { url: `https://cdn.hiapi.test/random-${uploads}.png` } };
+					}
+					return createdTask('task_retry_upload');
+				},
+			});
+			await new HiApi().execute.call(context);
+			return calls.find((call) => call.url.endsWith('/v1/tasks'))?.body;
+		};
+
+		const first = await submitBody();
+		// Retry On Fail re-runs execute() for the same execution/node/item/run.
+		const second = await submitBody();
+
+		expect(second).toEqual(first);
+		expect(uploads).toBe(1);
+		expect(JSON.stringify(first)).toContain('https://cdn.hiapi.test/random-1.png');
+	});
+
+	it('explains a 422 idempotency mismatch and says no double charge', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams(),
+			http: () => {
+				throw httpError(422, {
+					code: 422,
+					error_code: 'IDEMPOTENCY_KEY_REUSED',
+					message: 'idempotency key reused with a different request body',
+				});
+			},
+		});
+
+		let caught: Error & { description?: string } = new Error('not thrown');
+		try {
+			await new HiApi().execute.call(context);
+		} catch (error) {
+			caught = error as Error & { description?: string };
+		}
+
+		expect(caught.message).toContain('no double charge');
+		expect(String(caught.description)).toMatch(/Idempotency-Key: [0-9a-f]{32}/);
+		expect(String(caught.description)).toContain('NOT charged twice');
+	});
+
 	it('marks a replayed request when HiAPI reuses the task behind the Idempotency-Key', async () => {
 		const { context } = createExecuteContext({
 			parameters: createParams({ waitForCompletion: false }),
@@ -169,6 +233,7 @@ describe('HiAPI node - Create Task', () => {
 					},
 				} as never,
 			],
+			binaryBuffers: { data: Buffer.from('first-file-bytes'), second: Buffer.from('second-file-bytes') },
 			http: (call) => {
 				if (call.url.endsWith('/v1/uploads')) {
 					uploads += 1;

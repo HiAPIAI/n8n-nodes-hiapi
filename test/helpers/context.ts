@@ -57,6 +57,8 @@ export interface ExecuteContextOptions {
 	runIndex?: number;
 	/** Bytes returned by helpers.getBinaryDataBuffer. */
 	binaryBuffer?: Buffer;
+	/** Per-binary-property bytes (falls back to binaryBuffer). */
+	binaryBuffers?: Record<string, Buffer>;
 }
 
 export function createExecuteContext(options: ExecuteContextOptions): {
@@ -113,8 +115,11 @@ export function createExecuteContext(options: ExecuteContextOptions): {
 			},
 			getBinaryDataBuffer: async (itemIndex: number, propertyName: string) => {
 				void itemIndex;
-				void propertyName;
-				return options.binaryBuffer ?? Buffer.from('fake-binary');
+				return (
+					options.binaryBuffers?.[propertyName] ??
+					options.binaryBuffer ??
+					Buffer.from('fake-binary')
+				);
 			},
 			prepareBinaryData: async (buffer: Buffer, fileName: string, mimeType: string) => ({
 				data: buffer.toString('base64'),

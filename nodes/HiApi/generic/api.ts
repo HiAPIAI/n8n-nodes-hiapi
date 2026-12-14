@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type { IExecuteFunctions } from 'n8n-workflow';
 import { NodeApiError, NodeOperationError, sleep } from 'n8n-workflow';
@@ -348,6 +348,44 @@ function buildMultipartBody(file: UploadFileInput): { body: Buffer; contentType:
 	);
 	const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
 	return { body: Buffer.concat([head, file.buffer, tail]), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+const UPLOAD_URL_CACHE_TTL_MS = 60 * 60 * 1000;
+const uploadUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+/**
+ * HiAPI returns a fresh random URL for every upload, but the task request body
+ * must stay byte-identical for an idempotent replay. n8n re-runs the whole
+ * execute() for Retry On Fail, so the uploaded URL is cached per
+ * Idempotency-Key + file bytes and reused inside the same process.
+ */
+export function clearUploadUrlCache(): void {
+	uploadUrlCache.clear();
+}
+
+export function getUploadUrlCacheSize(): number {
+	return uploadUrlCache.size;
+}
+
+export async function uploadFileCached(
+	context: IExecuteFunctions,
+	baseUrl: string,
+	idempotencyKey: string,
+	file: UploadFileInput,
+): Promise<string> {
+	const digest = createHash('sha256').update(file.buffer).digest('hex');
+	const cacheKey = `${idempotencyKey}|${digest}`;
+	const now = Date.now();
+
+	for (const [cachedKey, entry] of uploadUrlCache) {
+		if (entry.expiresAt <= now) uploadUrlCache.delete(cachedKey);
+	}
+	const cached = uploadUrlCache.get(cacheKey);
+	if (cached) return cached.url;
+
+	const url = await uploadFile(context, baseUrl, file);
+	uploadUrlCache.set(cacheKey, { url, expiresAt: now + UPLOAD_URL_CACHE_TTL_MS });
+	return url;
 }
 
 /**
