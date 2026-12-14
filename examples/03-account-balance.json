@@ -1,0 +1,47 @@
+{
+  "name": "HiAPI - check account balance",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "ca721bbe-b080-4a82-ba61-2904cb09feee",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getBalance"
+      },
+      "id": "04b16368-0e17-4e50-aa86-31f488f51195",
+      "name": "HiAPI",
+      "type": "n8n-nodes-hiapi.hiApi",
+      "typeVersion": 1,
+      "position": [
+        220,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "HiAPI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

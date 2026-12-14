@@ -1,0 +1,106 @@
+{
+  "name": "HiAPI - create a video, poll with Get Task",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "6a10b830-7d05-4460-96da-0a0925ff2937",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "createTask",
+        "model": "seedance-2.0-mini",
+        "prompt": "slow dolly-in over a misty mountain ridge at sunrise, cinematic",
+        "waitForCompletion": false,
+        "downloadBinary": false,
+        "additionalFields": {
+          "inputJson": "{\"resolution\": \"480p\", \"duration\": 5, \"generate_audio\": false}"
+        }
+      },
+      "id": "44188c78-0da1-4520-b243-4c661e9ea0cb",
+      "name": "HiAPI Create Task",
+      "type": "n8n-nodes-hiapi.hiApi",
+      "typeVersion": 1,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 20,
+        "unit": "seconds"
+      },
+      "id": "8d0543ff-26cc-40f0-8241-1a85d558c41f",
+      "name": "Wait 20s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "7ed14e69-d3fe-4fe3-baf5-b602631ce77a"
+    },
+    {
+      "parameters": {
+        "operation": "getTask",
+        "taskId": "={{ $('HiAPI Create Task').item.json.taskId }}",
+        "downloadBinary": true
+      },
+      "id": "ff3fe3b4-04f7-4ddb-b882-8bf406c4d631",
+      "name": "HiAPI Get Task",
+      "type": "n8n-nodes-hiapi.hiApi",
+      "typeVersion": 1,
+      "position": [
+        660,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "HiAPI Create Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HiAPI Create Task": {
+      "main": [
+        [
+          {
+            "node": "Wait 20s",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 20s": {
+      "main": [
+        [
+          {
+            "node": "HiAPI Get Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

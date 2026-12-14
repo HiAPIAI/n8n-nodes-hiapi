@@ -1,0 +1,64 @@
+{
+	"name": "n8n-nodes-hiapi",
+	"version": "0.1.0",
+	"description": "n8n community node for HiAPI \u2014 run async image, video, audio and 3D generation tasks on one unified API",
+	"license": "MIT",
+	"homepage": "https://hiapi.ai",
+	"keywords": [
+		"n8n-community-node-package",
+		"n8n",
+		"hiapi",
+		"ai",
+		"image-generation",
+		"video-generation",
+		"text-to-speech"
+	],
+	"author": {
+		"name": "HiAPI",
+		"email": "support@hiapi.ai"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/HiAPIAI/n8n-nodes-hiapi.git"
+	},
+	"bugs": {
+		"url": "https://github.com/HiAPIAI/n8n-nodes-hiapi/issues"
+	},
+	"scripts": {
+		"build": "n8n-node build",
+		"build:watch": "tsc --watch",
+		"dev": "n8n-node dev",
+		"lint": "n8n-node lint",
+		"lint:fix": "n8n-node lint --fix",
+		"test": "vitest run",
+		"models:snapshot": "node scripts/build-models-snapshot.mjs",
+		"release": "n8n-node release",
+		"prepublishOnly": "n8n-node prerelease"
+	},
+	"files": [
+		"dist",
+		"!dist/docs"
+	],
+	"n8n": {
+		"n8nNodesApiVersion": 1,
+		"strict": true,
+		"credentials": [
+			"dist/credentials/HiApiApi.credentials.js"
+		],
+		"nodes": [
+			"dist/nodes/HiApi/HiApi.node.js"
+		]
+	},
+	"devDependencies": {
+		"@n8n/node-cli": "^1.5.5",
+		"eslint": "9.32.0",
+		"n8n-workflow": "^3.5.3",
+		"prettier": "3.6.2",
+		"release-it": "^21.1.0",
+		"typescript": "5.9.2",
+		"vitest": "^3.2.4"
+	},
+	"peerDependencies": {
+		"n8n-workflow": "*"
+	}
+}
