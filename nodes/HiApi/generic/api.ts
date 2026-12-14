@@ -316,8 +316,12 @@ export async function getTask(
 	return (response?.data ?? response) as HiApiTaskData;
 }
 
-export function getBaseUrl(context: IExecuteFunctions): string {
-	const credentials = context.getCredentials('hiApiApi') as { baseUrl?: string } | undefined;
+export async function getBaseUrl(context: IExecuteFunctions): Promise<string> {
+	// getCredentials() is async in n8n; awaiting it keeps a custom gateway/base
+	// URL in effect instead of silently falling back to api.hiapi.sh.
+	const credentials = (await context.getCredentials('hiApiApi')) as
+		| { baseUrl?: string }
+		| undefined;
 	const baseUrl = credentials?.baseUrl?.trim();
 	return baseUrl && baseUrl.length > 0 ? baseUrl : DEFAULT_BASE_URL;
 }

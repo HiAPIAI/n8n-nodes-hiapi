@@ -794,6 +794,48 @@ describe('HiAPI node - errors, retries and continueOnFail', () => {
 		expect(calls.filter((call) => call.method === 'POST')).toHaveLength(2);
 	});
 
+	it('awaits the credential and uses a custom base URL for every request', async () => {
+		let uploads = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({
+				model: 'flux-2-klein-4b/image-to-image',
+				waitForCompletion: false,
+				imageBinaryProperties: 'data',
+			}),
+			credentials: { apiKey: 'gateway-key', baseUrl: 'https://gateway.example/' },
+			items: [
+				{ json: {}, binary: { data: { fileName: 'a.png', mimeType: 'image/png' } } } as never,
+			],
+			http: (call) => {
+				if (call.url.endsWith('/v1/uploads')) {
+					uploads += 1;
+					return { code: 200, data: { url: 'https://cdn.hiapi.test/up.png' } };
+				}
+				return createdTask('task_gateway');
+			},
+		});
+
+		await new HiApi().execute.call(context);
+		const uploadCall = calls.find((call) => call.url.endsWith('/v1/uploads'));
+		const taskCall = calls.find((call) => call.url.endsWith('/v1/tasks'));
+
+		expect(uploads).toBe(1);
+		expect(uploadCall?.url).toBe('https://gateway.example/v1/uploads');
+		expect(taskCall?.url).toBe('https://gateway.example/v1/tasks');
+	});
+
+	it('uses the custom base URL for the account balance too', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: { operation: 'getBalance' },
+			credentials: { apiKey: 'gateway-key', baseUrl: ' https://gateway.example ' },
+			http: () => ({ object: 'account_balance', balance_usd: 1, used_usd: 0, currency: 'USD' }),
+		});
+
+		await new HiApi().execute.call(context);
+
+		expect(calls[0].url).toBe('https://gateway.example/v1/account/balance');
+	});
+
 	it('returns an error item instead of failing when continueOnFail is on', async () => {
 		const { context } = createExecuteContext({
 			parameters: createParams(),

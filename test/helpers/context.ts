@@ -78,7 +78,8 @@ export function createExecuteContext(options: ExecuteContextOptions): {
 		getInputData: () => items,
 		getNodeParameter: (name: string, _itemIndex: number, fallback?: unknown) =>
 			name in options.parameters ? options.parameters[name] : fallback,
-		getCredentials: () => ({
+		// n8n's getCredentials() is async; await it in the fake to catch missing awaits.
+		getCredentials: async () => ({
 			apiKey: 'test-api-key',
 			baseUrl: 'https://api.hiapi.test',
 			...options.credentials,

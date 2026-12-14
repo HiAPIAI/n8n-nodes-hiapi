@@ -375,7 +375,7 @@ function getRunIndexSafe(context: IExecuteFunctions): number {
 async function getBalance(context: IExecuteFunctions): Promise<INodeExecutionData> {
 	const response = await hiApiRequest<{ data?: IDataObject }>(context, {
 		method: 'GET',
-		baseUrl: getBaseUrl(context),
+		baseUrl: await getBaseUrl(context),
 		path: '/v1/account/balance',
 		timeoutMs: 30000,
 	});
@@ -408,7 +408,7 @@ async function createTask(
 		context.getNodeParameter('imageBinaryProperties', itemIndex, '') ?? '',
 	);
 	const additional = (context.getNodeParameter('additionalFields', itemIndex, {}) ?? {}) as IDataObject;
-	const baseUrl = getBaseUrl(context);
+	const baseUrl = await getBaseUrl(context);
 	const idempotencyKey = resolveIdempotencyKey(context, itemIndex, additional.idempotencyKey);
 	progress.idempotencyKey = idempotencyKey;
 
@@ -561,7 +561,7 @@ async function fetchAndFormatTask(
 	const maxDownloadMb = Number(
 		context.getNodeParameter('maxDownloadSizeMb', itemIndex, DEFAULT_MAX_DOWNLOAD_MB),
 	);
-	const data = await getTask(context, getBaseUrl(context), taskId);
+	const data = await getTask(context, await getBaseUrl(context), taskId);
 	throwIfTaskFailed(context, taskId, data);
 
 	return buildTaskItem(context, data, taskId, downloadBinary, maxDownloadMb);
