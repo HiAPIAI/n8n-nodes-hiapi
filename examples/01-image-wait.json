@@ -1,0 +1,54 @@
+{
+  "name": "HiAPI - create an image and wait",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "7e226111-0c5d-4351-b445-5401324ba113",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "createTask",
+        "model": "flux-2-klein-4b/text-to-image",
+        "prompt": "a cozy wooden cabin in a snowy forest at dusk, soft golden window light, cinematic",
+        "waitForCompletion": true,
+        "downloadBinary": true,
+        "additionalFields": {
+          "inputJson": "{\"resolution\": \"0.25 MP\", \"aspect_ratio\": \"16:9\"}"
+        }
+      },
+      "id": "242f46b4-5f2d-4edd-958f-23586ddcba3e",
+      "name": "HiAPI",
+      "type": "n8n-nodes-hiapi.hiApi",
+      "typeVersion": 1,
+      "position": [
+        220,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "HiAPI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

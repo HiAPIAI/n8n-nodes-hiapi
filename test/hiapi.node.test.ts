@@ -1,0 +1,360 @@
+import { describe, expect, it } from 'vitest';
+
+import { HiApi } from '../nodes/HiApi/HiApi.node';
+import { createExecuteContext, httpError } from './helpers/context';
+
+const MODEL = 'flux-2-klein-4b/text-to-image';
+
+function createParams(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return {
+		operation: 'createTask',
+		model: MODEL,
+		prompt: 'a cat astronaut',
+		waitForCompletion: true,
+		downloadBinary: false,
+		additionalFields: { pollIntervalSeconds: 0.2 },
+		...overrides,
+	};
+}
+
+function createdTask(taskId = 'task_1'): unknown {
+	return { code: 200, data: { taskId } };
+}
+
+describe('HiAPI node - Create Task', () => {
+	it('creates a task, polls it and returns the output list', async () => {
+		let polls = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams(),
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_1');
+				polls += 1;
+				if (polls === 1) return { data: { taskId: 'task_1', status: 'handling' } };
+				return {
+					data: {
+						taskId: 'task_1',
+						status: 'success',
+						model: MODEL,
+						output: [
+							{
+								artifactId: 'art_1',
+								url: 'https://cdn.hiapi.test/art_1.png',
+								type: 'image',
+								expireAt: '2026-12-15T00:00:00Z',
+							},
+						],
+					},
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const item = result[0][0];
+
+		expect(item.json.taskId).toBe('task_1');
+		expect(item.json.status).toBe('success');
+		expect(item.json.output).toEqual([
+			expect.objectContaining({ url: 'https://cdn.hiapi.test/art_1.png', type: 'image' }),
+		]);
+		expect(item.binary).toBeUndefined();
+		expect(polls).toBe(2);
+
+		expect(calls[0]).toMatchObject({
+			credentialType: 'hiApiApi',
+			method: 'POST',
+			url: 'https://api.hiapi.test/v1/tasks',
+			body: { model: MODEL, input: { prompt: 'a cat astronaut' } },
+		});
+		expect(calls[0].headers?.['idempotency-key']).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+		);
+	});
+
+	it('merges Input Parameters JSON and the callback URL into the task body', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({
+				model: 'flux-2-klein-4b/text-to-image',
+				waitForCompletion: false,
+				additionalFields: {
+					inputJson: { resolution: '0.25 MP', aspect_ratio: '16:9' },
+					callbackUrl: 'https://example.com/hook',
+				},
+			}),
+			http: () => createdTask('task_2'),
+		});
+
+		await new HiApi().execute.call(context);
+
+		expect(calls[0].body).toEqual({
+			model: MODEL,
+			input: { resolution: '0.25 MP', aspect_ratio: '16:9', prompt: 'a cat astronaut' },
+			callback: { url: 'https://example.com/hook' },
+		});
+	});
+
+	it('accepts Input Parameters JSON as a string', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({
+				prompt: '',
+				waitForCompletion: false,
+				additionalFields: { inputJson: '{"prompt":"from json","seed":7}' },
+			}),
+			http: () => createdTask('task_3'),
+		});
+
+		await new HiApi().execute.call(context);
+
+		expect(calls[0].body).toEqual({ model: MODEL, input: { prompt: 'from json', seed: 7 } });
+	});
+
+	it('sends the prompt as "text" for speech models', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({
+				model: 'qwen-audio-3.1-tts-flash',
+				prompt: 'Hello from HiAPI',
+				waitForCompletion: false,
+				additionalFields: { inputJson: '{"voice":"longanhuan_v3.1"}' },
+			}),
+			http: () => createdTask('task_audio'),
+		});
+
+		await new HiApi().execute.call(context);
+
+		expect(calls[0].body).toEqual({
+			model: 'qwen-audio-3.1-tts-flash',
+			input: { voice: 'longanhuan_v3.1', text: 'Hello from HiAPI' },
+		});
+	});
+
+	it('rejects invalid Input Parameters JSON with a readable error', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({ additionalFields: { inputJson: '{not json' } }),
+			http: () => createdTask(),
+		});
+
+		await expect(new HiApi().execute.call(context)).rejects.toThrow(
+			'Input Parameters must be valid JSON',
+		);
+		expect(calls).toHaveLength(0);
+	});
+
+	it('returns the task ID immediately when Wait for Completion is off', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({ waitForCompletion: false }),
+			http: () => createdTask('task_now'),
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json).toMatchObject({
+			taskId: 'task_now',
+			status: 'queued',
+			model: MODEL,
+		});
+		expect(calls.filter((call) => call.method === 'GET')).toHaveLength(0);
+	});
+
+	it('surfaces the HiAPI error message when the task fails', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({ additionalFields: { pollIntervalSeconds: 0.2 } }),
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_fail');
+				return {
+					data: {
+						taskId: 'task_fail',
+						status: 'fail',
+						error: { code: 'CONTENT_MODERATION', message: 'prompt rejected by safety filter' },
+					},
+				};
+			},
+		});
+
+		await expect(new HiApi().execute.call(context)).rejects.toThrow(
+			'prompt rejected by safety filter',
+		);
+	});
+
+	it('does not fail on timeout but returns the task ID and a hint', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams({
+				additionalFields: { pollIntervalSeconds: 0.2, timeoutMinutes: 0.002 },
+			}),
+			http: (call) =>
+				call.method === 'POST'
+					? createdTask('task_slow')
+					: { data: { taskId: 'task_slow', status: 'handling' } },
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const json = result[0][0].json;
+
+		expect(json.taskId).toBe('task_slow');
+		expect(json.status).toBe('handling');
+		expect(json.timedOut).toBe(true);
+		expect(String(json.hint)).toContain('Get Task');
+	});
+
+	it('downloads the generated files as binary data when asked', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({ downloadBinary: true }),
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_bin');
+				if (call.url === 'https://cdn.hiapi.test/out.png') {
+					return { body: Buffer.from('fake-png'), headers: { 'content-type': 'image/png' } };
+				}
+				return {
+					data: {
+						taskId: 'task_bin',
+						status: 'success',
+						output: [{ url: 'https://cdn.hiapi.test/out.png', type: 'image' }],
+					},
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const binary = result[0][0].binary?.data;
+
+		expect(binary?.mimeType).toBe('image/png');
+		expect(binary?.fileExtension).toBe('png');
+		expect(Buffer.from(String(binary?.data), 'base64').toString()).toBe('fake-png');
+		expect(calls.some((call) => call.url === 'https://cdn.hiapi.test/out.png')).toBe(true);
+	});
+});
+
+describe('HiAPI node - Get Task and Get Balance', () => {
+	it('fetches a finished task and its binary output', async () => {
+		const { context } = createExecuteContext({
+			parameters: { operation: 'getTask', taskId: 'task_42', downloadBinary: true },
+			http: (call) => {
+				if (call.url === 'https://cdn.hiapi.test/video.mp4') {
+					return { body: Buffer.from('fake-mp4'), headers: { 'content-type': 'video/mp4' } };
+				}
+				return {
+					data: {
+						taskId: 'task_42',
+						status: 'success',
+						output: [{ url: 'https://cdn.hiapi.test/video.mp4', type: 'video' }],
+					},
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json).toMatchObject({ taskId: 'task_42', status: 'success' });
+		expect(result[0][0].binary?.data?.mimeType).toBe('video/mp4');
+	});
+
+	it('surfaces the task error message on a failed task', async () => {
+		const { context } = createExecuteContext({
+			parameters: { operation: 'getTask', taskId: 'task_bad', downloadBinary: false },
+			http: () => ({
+				data: {
+					taskId: 'task_bad',
+					status: 'fail',
+					error: { code: 'GENERATION_FAILED', message: 'upstream model crashed' },
+				},
+			}),
+		});
+
+		await expect(new HiApi().execute.call(context)).rejects.toThrow('upstream model crashed');
+	});
+
+	it('returns the account balance', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: { operation: 'getBalance' },
+			http: () => ({
+				object: 'account_balance',
+				balance_usd: 42.5,
+				used_usd: 7.5,
+				currency: 'USD',
+			}),
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json).toMatchObject({
+			object: 'account_balance',
+			balance_usd: 42.5,
+			currency: 'USD',
+		});
+		expect(calls[0]).toMatchObject({
+			credentialType: 'hiApiApi',
+			method: 'GET',
+			url: 'https://api.hiapi.test/v1/account/balance',
+		});
+	});
+});
+
+describe('HiAPI node - errors, retries and continueOnFail', () => {
+	it('exposes the HiAPI error.message on a 400 response', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams(),
+			http: () => {
+				throw httpError(400, {
+					code: 400,
+					data: null,
+					error_code: 'INVALID_REQUEST',
+					message: 'invalid input: prompt: missing required field "prompt"',
+				});
+			},
+		});
+
+		await expect(new HiApi().execute.call(context)).rejects.toThrow(
+			'invalid input: prompt: missing required field "prompt"',
+		);
+	});
+
+	it('does not retry a 409 conflict and reports it', async () => {
+		const { context, calls } = createExecuteContext({
+			parameters: createParams(),
+			http: () => {
+				throw httpError(409, {
+					code: 409,
+					error_code: 'IDEMPOTENT_REQUEST_IN_PROGRESS',
+					message: 'the request with this Idempotency-Key is still being processed',
+				});
+			},
+		});
+
+		await expect(new HiApi().execute.call(context)).rejects.toThrow(/still being processed/);
+		expect(calls).toHaveLength(1);
+	});
+
+	it('reuses the same Idempotency-Key when a network error is retried', async () => {
+		let posts = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({ waitForCompletion: false }),
+			http: () => {
+				posts += 1;
+				if (posts <= 2) {
+					throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+				}
+				return createdTask('task_retry');
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const postCalls = calls.filter((call) => call.method === 'POST');
+
+		expect(result[0][0].json.taskId).toBe('task_retry');
+		expect(postCalls).toHaveLength(3);
+		const keys = postCalls.map((call) => call.headers?.['idempotency-key']);
+		expect(new Set(keys).size).toBe(1);
+	});
+
+	it('returns an error item instead of failing when continueOnFail is on', async () => {
+		const { context } = createExecuteContext({
+			parameters: createParams(),
+			continueOnFail: true,
+			http: () => {
+				throw httpError(400, { message: 'model not available via /v1/tasks' });
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json.error).toBe('model not available via /v1/tasks');
+	});
+});
