@@ -114,7 +114,9 @@ Import them with **Workflow menu → Import from File**, then select your HiAPI 
 
 ### Reliability details
 
-- **Idempotency:** one generation gets one `Idempotency-Key`, derived from the execution ID, node name, item index and run index (SHA-256 prefix). n8n's **Retry On Fail**, item retries inside the same execution, and the node's own HTTP retries all reuse the key, so HiAPI replays the original task instead of charging twice. A new execution — manual re-run, "Retry execution", or a different item/run — produces a new key, because that is a new (paid) generation. When n8n exposes no execution ID (single-step manual tests) the node falls back to a random UUID. The key used is returned as `idempotencyKey` and can be overridden with **Additional Fields → Idempotency Key**.
+- **Idempotency:** one generation gets one `Idempotency-Key`, derived from the execution ID, node name, item index and run index (SHA-256 prefix). n8n's **Retry On Fail**, item retries inside the same execution, and the node's own HTTP retries all reuse the key, so HiAPI replays the original task instead of charging twice. A new execution — manual re-run, "Retry execution", or a different item/run — produces a new key, because that is a new (paid) generation. Uploaded images are cached in-process per key and file bytes for one hour, so a retried run submits the same request body instead of a freshly uploaded URL (otherwise HiAPI answers 422). If HiAPI still reports an idempotency mismatch, the error says the task was already created, that the run was not charged twice and where to look for it. A create request that gets 409 ("still processing") is retried with the same key for up to 60 seconds (honouring `Retry-After`) until HiAPI replays the task. The key used is returned as `idempotencyKey` and can be overridden with **Additional Fields → Idempotency Key**.
+- **Manual Idempotency Key:** when you set **Additional Fields → Idempotency Key**, use a value that stays the same across retries — never an expression that changes on every run (for example `{{$now}}` or a random UUID). A changing key defeats the replay protection and can charge the same generation twice.
+- **No execution ID:** n8n does not expose an execution ID in single-step manual executions. There the node falls back to a random key per call, so **Retry On Fail or a manual re-run of that step creates a new task** (and a new charge) rather than replaying the previous one. Run the whole workflow (or use a fixed custom Idempotency Key) when you need retry safety.
 - 408/425/429/5xx and network errors are retried up to four times with backoff; 4xx errors are not retried. Status polling survives a few short network drops and a brief 404 right after creation (30 s grace).
 - On timeout the task is not a failure: the item carries `taskId`, `status` and a `hint`, so **Get Task** can fetch the result later.
 - Result downloads retry transient CDN errors and are size-checked (HEAD) before loading into memory.
@@ -169,7 +171,9 @@ HiAPI 是一个统一的异步生成接口：图片、视频、音频、3D 和�
 要点：
 
 - 结果文件勾选 **Download Result Files** 会下载成 n8n 二进制数据；HiAPI 的临时链接会过期，需要长期保留时请打开。**Max Download Size (MB)** 默认 200，超限的文件只保留 URL（写进 `skippedDownloads`），避免大视频把 n8n 内存打爆。
-- 幂等：`Idempotency-Key` 由执行 ID、节点名、item 序号和 run 序号派生（SHA-256 前 32 位）。n8n 的 **Retry On Fail**、同一次执行内的重试和节点内部 HTTP 重试都复用同一个 key，HiAPI 会按原任务重放，不会重复扣费；手动重跑或「重试执行」是新执行 = 新生成、会重新计费（可用 **Idempotency Key** 字段手动指定）。拿不到执行 ID 时退回随机 UUID。实际使用的 key 会输出为 `idempotencyKey`。
+- 幂等：`Idempotency-Key` 由执行 ID、节点名、item 序号和 run 序号派生（SHA-256 前 32 位）。n8n 的 **Retry On Fail**、同一次执行内的重试和节点内部 HTTP 重试都复用同一个 key，HiAPI 会按原任务重放，不会重复扣费；手动重跑或「重试执行」是新执行 = 新生成、会重新计费（可用 **Idempotency Key** 字段手动指定）。上传的图片会按「key + 文件字节」在进程内缓存 1 小时，重试时提交的 body 不变（否则 HiAPI 会 422）；真遇到 422 幂等冲突时，报错会说明任务已创建、没有重复扣费，并提示到 HiAPI 控制台按时间找回。建单遇到 409（上一次请求还在处理）会用同一个 key 按 `Retry-After` 最多重试 60 秒，直到拿到重放的 200。实际使用的 key 会输出为 `idempotencyKey`。
+- 手动指定 **Idempotency Key** 时，必须用每次重试都不变的值：不要用 `{{$now}}`、随机 UUID 这类每次运行都会变的表达式，否则会绕过重放保护、可能重复扣费。
+- n8n 手动「单步执行」拿不到 execution ID，此时 key 回退为随机值：**对该步骤开 Retry On Fail 或手动重跑会创建新任务（重新计费）**，不会重放上一次的任务；需要重试安全时请跑整条工作流，或手填一个固定的 Idempotency Key。
 - 超时不判失败：会返回当前状态、任务号和提示，稍后用任务号仍能取回结果。
 - 失败信息直接透出 HiAPI 的 `error.message`；支持 `continueOnFail`，任务已创建时错误 item 仍带 `taskId`。
 - 计费按 HiAPI 官网实时价格从你的 HiAPI 账户扣除，下拉里的价格是模型的起价。
