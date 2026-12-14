@@ -1,0 +1,91 @@
+{
+  "name": "HiAPI - image to image from binary data",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "34b5d397-247b-4eee-bfcd-f83ca71b9d60",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "createTask",
+        "model": "flux-2-klein-4b/text-to-image",
+        "prompt": "a small red paper boat on a calm blue lake, soft daylight, minimal",
+        "imageBinaryProperties": "",
+        "waitForCompletion": true,
+        "downloadBinary": true,
+        "maxDownloadSizeMb": 200,
+        "additionalFields": {
+          "inputJson": "{\"resolution\": \"0.25 MP\", \"aspect_ratio\": \"1:1\"}",
+          "pollIntervalSeconds": 3
+        }
+      },
+      "id": "65324566-fe10-4c65-8428-517f3e282e8c",
+      "name": "HiAPI Text To Image",
+      "type": "n8n-nodes-hiapi.hiApi",
+      "typeVersion": 1,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "createTask",
+        "model": "flux-2-klein-4b/image-to-image",
+        "prompt": "repaint the same scene as a soft watercolor illustration",
+        "imageBinaryProperties": "data",
+        "waitForCompletion": true,
+        "downloadBinary": true,
+        "maxDownloadSizeMb": 200,
+        "additionalFields": {
+          "inputJson": "{\"resolution\": \"0.25 MP\", \"aspect_ratio\": \"1:1\"}",
+          "pollIntervalSeconds": 3
+        }
+      },
+      "id": "9e587361-abde-4dd7-a887-e75b55c4a065",
+      "name": "HiAPI Image To Image",
+      "type": "n8n-nodes-hiapi.hiApi",
+      "typeVersion": 1,
+      "position": [
+        520,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "HiAPI Text To Image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HiAPI Text To Image": {
+      "main": [
+        [
+          {
+            "node": "HiAPI Image To Image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

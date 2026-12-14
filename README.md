@@ -108,6 +108,7 @@ Ready-made workflows live in [`examples/`](./examples):
 | `01-image-wait.json` | Create an image, wait for it, download it as binary |
 | `02-video-nowait-get-task.json` | Create a video without waiting, poll with Get Task |
 | `03-account-balance.json` | Read the account balance |
+| `04-image-to-image-from-binary.json` | Text-to-image, then image-to-image using the generated binary |
 
 Import them with **Workflow menu → Import from File**, then select your HiAPI credential.
 
