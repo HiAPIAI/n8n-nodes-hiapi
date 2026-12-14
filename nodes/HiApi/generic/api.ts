@@ -5,7 +5,7 @@ import type { HiApiTaskData } from './types';
 
 export const DEFAULT_BASE_URL = 'https://api.hiapi.sh';
 export const DEFAULT_POLL_INTERVAL_SECONDS = 5;
-const MAX_RETRIES = 2;
+const MAX_RETRIES = 4;
 
 const RETRYABLE_NETWORK_CODES = new Set([
 	'ECONNRESET',
@@ -86,15 +86,19 @@ export function isRetryableError(error: unknown): boolean {
 	if (httpCode !== undefined) {
 		return httpCode === 408 || httpCode === 425 || httpCode === 429 || httpCode >= 500;
 	}
+
 	const record = asRecord(error);
-	const code = String(record?.code ?? '');
-	if (RETRYABLE_NETWORK_CODES.has(code)) return true;
+	// n8n stores network error codes in `httpCode` as a string (e.g. "ECONNRESET").
+	const rawCode = String(record?.httpCode ?? record?.code ?? '').toUpperCase();
+	if (RETRYABLE_NETWORK_CODES.has(rawCode)) return true;
+
 	const message = String(record?.message ?? '').toLowerCase();
 	return (
 		message.includes('socket hang up') ||
 		message.includes('econnreset') ||
 		message.includes('etimedout') ||
 		message.includes('network error') ||
+		message.includes('connection to the server was closed') ||
 		message.includes('timeout')
 	);
 }
@@ -105,7 +109,7 @@ function retryDelayMs(error: unknown, attempt: number): number {
 	const retryAfter = asRecord(response?.headers)?.['retry-after'];
 	const seconds = typeof retryAfter === 'string' ? Number(retryAfter) : NaN;
 	if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 30000);
-	return 500 * 2 ** attempt;
+	return Math.min(500 * 2 ** attempt, 8000);
 }
 
 export interface HiApiRequestOptions {
@@ -193,17 +197,42 @@ export async function waitForTask(
 	const deadline = Date.now() + Math.max(0.001, options.timeoutMinutes) * 60_000;
 	const startedAt = Date.now();
 	let polls = 0;
+	let consecutiveErrors = 0;
+	let lastData: HiApiTaskData | undefined;
 
 	for (;;) {
-		const data = await getTask(context, baseUrl, taskId);
+		let data: HiApiTaskData;
+		try {
+			data = await getTask(context, baseUrl, taskId);
+			consecutiveErrors = 0;
+		} catch (error) {
+			consecutiveErrors++;
+			// Long video polls should survive a short network wobble; give up
+			// only after repeated failures or when the error is not transient.
+			if (consecutiveErrors > 3 || !isRetryableError(error)) {
+				throw toNodeApiError(context, error, `Could not read the status of task ${taskId}`);
+			}
+			if (Date.now() + pollIntervalMs > deadline) {
+				throw toNodeApiError(context, error, `Could not read the status of task ${taskId}`);
+			}
+			await sleep(pollIntervalMs, context.getExecutionCancelSignal?.());
+			continue;
+		}
+
 		polls++;
+		lastData = data;
 
 		if (data.status === 'success' || data.status === 'fail') {
 			return { data, timedOut: false, elapsedSeconds: (Date.now() - startedAt) / 1000, polls };
 		}
 
 		if (Date.now() + pollIntervalMs > deadline) {
-			return { data, timedOut: true, elapsedSeconds: (Date.now() - startedAt) / 1000, polls };
+			return {
+				data: lastData,
+				timedOut: true,
+				elapsedSeconds: (Date.now() - startedAt) / 1000,
+				polls,
+			};
 		}
 
 		await sleep(pollIntervalMs, context.getExecutionCancelSignal?.());
@@ -270,18 +299,44 @@ export async function downloadFile(
 	context: IExecuteFunctions,
 	url: string,
 	index: number,
+	namePrefix = 'hiapi',
 ): Promise<DownloadedFile> {
-	const response = (await context.helpers.httpRequest({
-		method: 'GET',
-		url,
-		encoding: 'arraybuffer',
-		returnFullResponse: true,
-		timeout: 120000,
-	})) as { body: Buffer; headers?: Record<string, string> };
+	const slug = namePrefix
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '-')
+		.replace(/^-+|-+$/g, '')
+		.slice(0, 60);
+	let lastError: unknown;
 
-	const buffer = Buffer.isBuffer(response.body) ? response.body : Buffer.from(response.body ?? '');
-	const mimeType = String(response.headers?.['content-type'] ?? 'application/octet-stream').split(';')[0];
-	const extension = guessExtension(mimeType, url);
-	const baseName = extension ? `hiapi-${Date.now()}-${index}.${extension}` : `hiapi-${Date.now()}-${index}`;
-	return { buffer, mimeType, fileName: baseName, fileExtension: extension };
+	// Freshly archived assets can briefly reset the connection at the CDN edge,
+	// so downloads are retried a couple of times (downloads are never billed).
+	for (let attempt = 0; attempt <= 2; attempt++) {
+		try {
+			const response = (await context.helpers.httpRequest({
+				method: 'GET',
+				url,
+				encoding: 'arraybuffer',
+				returnFullResponse: true,
+				timeout: 120000,
+			})) as { body: Buffer; headers?: Record<string, string> };
+
+			const buffer = Buffer.isBuffer(response.body)
+				? response.body
+				: Buffer.from(response.body ?? '');
+			const mimeType = String(response.headers?.['content-type'] ?? 'application/octet-stream').split(
+				';',
+			)[0];
+			const extension = guessExtension(mimeType, url);
+			const baseName = extension
+				? `${slug || 'hiapi'}-${Date.now()}-${index}.${extension}`
+				: `${slug || 'hiapi'}-${Date.now()}-${index}`;
+			return { buffer, mimeType, fileName: baseName, fileExtension: extension };
+		} catch (error) {
+			lastError = error;
+			if (attempt === 2 || !isRetryableError(error)) break;
+			await sleep(1000 * (attempt + 1), context.getExecutionCancelSignal?.());
+		}
+	}
+
+	throw lastError;
 }

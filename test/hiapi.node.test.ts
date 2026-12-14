@@ -70,6 +70,37 @@ describe('HiAPI node - Create Task', () => {
 		);
 	});
 
+	it('retries a download once the CDN edge recovers and names the file after the model', async () => {
+		let downloads = 0;
+		const { context } = createExecuteContext({
+			parameters: createParams({ downloadBinary: true }),
+			http: (call) => {
+				if (call.method === 'POST') return createdTask('task_dl');
+				if (call.url === 'https://cdn.hiapi.test/flux.png') {
+					downloads += 1;
+					if (downloads === 1) {
+						throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+					}
+					return { body: Buffer.from('png-bytes'), headers: { 'content-type': 'image/png' } };
+				}
+				return {
+					data: {
+						taskId: 'task_dl',
+						status: 'success',
+						model: MODEL,
+						output: [{ url: 'https://cdn.hiapi.test/flux.png', type: 'image' }],
+					},
+				};
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+		const binary = result[0][0].binary?.data;
+
+		expect(downloads).toBe(2);
+		expect(binary?.fileName).toMatch(/^flux-2-klein-4b-text-to-image-\d+-0\.png$/);
+	});
+
 	it('merges Input Parameters JSON and the callback URL into the task body', async () => {
 		const { context, calls } = createExecuteContext({
 			parameters: createParams({
@@ -320,6 +351,29 @@ describe('HiAPI node - errors, retries and continueOnFail', () => {
 
 		await expect(new HiApi().execute.call(context)).rejects.toThrow(/still being processed/);
 		expect(calls).toHaveLength(1);
+	});
+
+	it('retries transient network errors flagged with a string error code', async () => {
+		let posts = 0;
+		const { context, calls } = createExecuteContext({
+			parameters: createParams({ waitForCompletion: false }),
+			http: () => {
+				posts += 1;
+				if (posts === 1) {
+					const error = new Error(
+						'The connection to the server was closed unexpectedly, perhaps it is offline',
+					) as Error & { httpCode: string };
+					error.httpCode = 'ECONNRESET';
+					throw error;
+				}
+				return createdTask('task_net');
+			},
+		});
+
+		const result = await new HiApi().execute.call(context);
+
+		expect(result[0][0].json.taskId).toBe('task_net');
+		expect(calls.filter((call) => call.method === 'POST')).toHaveLength(2);
 	});
 
 	it('reuses the same Idempotency-Key when a network error is retried', async () => {

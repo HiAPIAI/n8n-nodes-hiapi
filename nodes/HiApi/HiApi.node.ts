@@ -432,7 +432,7 @@ async function buildTaskItem(
 
 		let file;
 		try {
-			file = await downloadFile(context, url, index);
+			file = await downloadFile(context, url, index, data.model ?? taskId);
 		} catch (error) {
 			throw toNodeApiError(context, error, `Could not download ${url}`);
 		}
