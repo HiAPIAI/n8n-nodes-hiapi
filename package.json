@@ -1,7 +1,7 @@
 {
 	"name": "n8n-nodes-hiapi",
 	"version": "0.1.0",
-	"description": "n8n community node for HiAPI \u2014 run async image, video, audio and 3D generation tasks on one unified API",
+	"description": "n8n community node for HiAPI — run async image, video, audio and 3D generation tasks on one unified API",
 	"license": "MIT",
 	"homepage": "https://hiapi.ai",
 	"keywords": [
@@ -60,5 +60,8 @@
 	},
 	"peerDependencies": {
 		"n8n-workflow": "*"
+	},
+	"publishConfig": {
+		"access": "public"
 	}
 }
